@@ -28,6 +28,7 @@ der eigenen Installation (Rechner, Versionen, Pakete auf dem Server) stehen nich
 | 2026-11-08 | **Öffentlich und erstes Release v0.3.5** (auf Ansage des Nutzers): `tomCSLK/opensecmon` und `tomCSLK/opensecagent` öffentlich (opensecagent mit, weil das Paket ihn enthält), private Meldung von Sicherheitslücken eingeschaltet; Release mit `dev/release.sh --publish` (Paket `opensecmon_0.3.5-1_amd64.deb` mit opensecagent 0.1.2, SHA-256 `bba6a3f9…`); Release-Notes nennen die Windows-Integration von opensecagent als in Arbeit. |
 | 2026-11-09 | **Deutsche Texte zu CVEs** (Vorhaben unten, Weg 1 und 2): Kurzfassung des BSI über dem englischen Text des CVE-Detail bei deutscher Oberfläche, Knopf „Übersetzen“ mit der Translator API des Browsers (übersetzt auf dem Rechner, nichts geht an fremde Dienste), `lang`-Angaben. 443 Tests. Dazu `cargo deny` mit begründeter Ausnahme für RUSTSEC-2026-0459 (mitgeliefertes SQLite, betrifft nur fremde Datenbankdateien; noch kein sqlx mit der Korrektur). |
 | 2026-11-09 | **Windows, Apple und Android im CVE-Detail** (Vorhaben unten): Abschnitt „Distributionen“ heißt „Betriebssysteme“ und zeigt neben Debian und Ubuntu Windows je Version (Build, Server Core, Architektur), Apple je System und Android je Version mit Patch-Ebene, aus den CNA-Angaben im CVE-Datensatz, mit Links zu den Herstellern; eigene Rechner stehen an ihrer Version mit dem Urteil des Abgleichs. Keine neue Quelle, keine Migration. 452 Tests. |
+| 2026-12-29 | **Issues #2 bis #4 behoben** (Fehlalarme bei RouterOS und OpenSSH, Einzelheiten unter „Abweichungen vom Entwurf“): Bereiche schlagen gröbere Aussagen, KEV-Untergrenze nicht bei Debians „unimportant“. Abhängigkeiten wegen 11 RustSec-Meldungen aktualisiert (der wöchentliche `cargo deny` scheiterte seit 2026-11-23). Keine Migration, kein Release. 482 Tests. |
 
 ## Context
 
@@ -1162,7 +1163,20 @@ Stand Phase 5 (2026-11-06):
   Watchlist-Stichwörter (Phrase in Titel und Produktnamen, ebenfalls nur die letzten 30 Tage): niedrig.
 - **Priorität mit Vertrauen als Abzug:** Priorität der Schwachstelle (CVSS × 7 + EPSS-Perzentil × 20, KEV mindestens
   90; Meldungen ohne CVE nach ihrer Schwere) minus 0 (hoch), 10 (mittel) oder 25 (niedrig). Ein mittlerer Treffer
-  einer KEV-CVE bleibt bei 90, ein niedriger nicht.
+  einer KEV-CVE bleibt bei 90, ein niedriger nicht. Seit 2026-12-29 (Issue #2) auch nicht, wenn Debian die Lücke als
+  „unimportant“ führt: dann gilt der Abzug (Standard 90 − 30 = 60). „negligible“ (Ubuntu) und „no-dsa“ ändern
+  an der Untergrenze nichts.
+- **Bereiche schlagen gröbere Aussagen** (2026-12-29, Issues #3 und #4): Lassen die Versionsbereiche der NVD oder des
+  CVE-Datensatzes die Version aus (`Verdict::RuledOut`), öffnet ein Advisory, das nur Obergrenzen je Zweig nennt
+  („<7.24.2“, „<7.25 beta 3“), keinen Treffer; ein geschlossener Bereich oder die genaue Version im Advisory schon.
+  Einzelne Versionen oder Update-Stände in der NVD schließen nichts aus, der CVE-Datensatz schließt andere Zweige nur
+  mit `defaultStatus: unaffected` aus. `defaultStatus: affected` hebt das Ende des eigenen Bereichs im selben Zweig
+  (alles bis auf den letzten Teil der Version gleich) nicht mehr auf: nach `lessThan` gilt die Version als behoben,
+  nach `lessThanOrEqual` trifft sie mittel. In einem nicht genannten Zweig bleibt es beim Treffer: Adobe nennt bei
+  ColdFusion nur den ältesten Zweig (`<= 2021.20`), obwohl 2023.x auch betroffen ist (eine erste Fassung ohne diese
+  Einschränkung verlor im Vergleich 49 Treffer). Eine Aussage des CVE-Datensatzes ohne passende Version verliert gegen
+  Bereiche der NVD. Vergleich alt/neu auf der Test-DB: RouterOS 7.24.6 9 → 1 (übrig CVE-2021-3014, die NVD nennt dort ein
+  Datum als Version), GitHub Enterprise Server 3.13.1 80 → 47, ColdFusion 2023.10, OpenSSH und Linux unverändert.
 - **BSI-Bereiche werden gepaart:** das BSI schreibt einen Bereich als zwei Produkte („>=5.4“ betroffen und „<7.1p2“
   ohne Status). Untere und obere halboffene Grenzen werden zu geschlossenen Bereichen verbunden; vorher traf „>=5.4“
   jede spätere Version (OpenSSH 9.6p1 bekam CVEs von 2016).

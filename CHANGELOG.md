@@ -73,6 +73,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A source could stop with "database is locked" when something else wrote at the same moment, e.g. the first import
   of the CVE list when a computer reported (found in a container test). Every write transaction now takes the
   write lock at its start and waits for it (`storage::write_tx`), as two of them already did.
+- An advisory that gives only the upper end per branch ("<7.24.2", "<7.25 beta 3", as the BSI writes them) opened
+  matches for versions that are already fixed in their branch. It no longer does when the ranges of the CVE record or
+  the NVD leave the installed version out (#4).
+- A CVE record with `defaultStatus: affected` matched versions right after the end of its own range with high
+  confidence (7.24.6 with "less than 7.24.5"). In the same branch the version now counts as fixed after "less than",
+  and matches with medium confidence after "less than or equal"; versions of a branch the record does not list
+  still match. A statement of the record without a matching version no longer outweighs ranges of the NVD that
+  leave the version out (#3).
+- A match that Debian rates "unimportant" no longer stays at the KEV floor, so the deduction for the rating counts
+  (with the default weights 60 instead of 90); Debian's packages are not at risk then (#2).
 
 ## [0.3.5] - 2026-11-08
 
