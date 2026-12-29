@@ -60,6 +60,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- `serde_json` 1.0.157 for RUSTSEC-2026-0650 (a crafted JSON document from a source could exhaust the stack and end
+  the server), -0649 and -0659; `lettre` 0.11.27 (RUSTSEC-2026-0665 to -0669), `url` 2.5.9 (-0592), `p521` 0.14.1
+  (-0662) and `curve25519-dalek` 5.1.1 (-0620), fixed as a precaution.
 - `lettre` 0.11.24 for RUSTSEC-2026-0560 to -0565 (SMTP: reply injection after STARTTLS by a man-in-the-middle,
   command injection through missing dot-stuffing, unbounded server replies).
 - `cargo deny` ignores RUSTSEC-2026-0459 (bundled SQLite before 3.54.0 with a crafted `-wal` file): opensecmon opens
