@@ -238,6 +238,45 @@ async fn triage_moves_matches_between_the_views() {
     assert!(reply.body.contains("Nur im LAN erreichbar"));
     assert!(reply.body.contains("only behind the VPN"));
 
+    // Ignore without any match ticked: nothing changes.
+    post_form(
+        &h,
+        &session,
+        &[
+            ("csrf_token", &csrf),
+            ("action", "ignore"),
+            ("vuln", "CVE-2026-20002"),
+            ("choose", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(state_of(&h, "CVE-2026-20002").await, ["new"]);
+
+    // The bulk bar of a filtered list leaves the other host alone.
+    let reply = send(&h.app, get("/", Some(&session))).await;
+    assert!(
+        reply
+            .body
+            .contains(r#"<input type="hidden" name="scope" value="list">"#)
+    );
+    sqlx::query("UPDATE matches SET state = 'seen' WHERE vuln = 'CVE-2026-10001'")
+        .execute(&h.state.pool)
+        .await
+        .unwrap();
+    post_form(
+        &h,
+        &session,
+        &[
+            ("csrf_token", &csrf),
+            ("scope", "list"),
+            ("back", "host=pi01"),
+            ("action", "done"),
+            ("vuln", "CVE-2026-10001"),
+        ],
+    )
+    .await;
+    assert_eq!(state_of(&h, "CVE-2026-10001").await, ["seen", "done"]);
+
     // Bulk: later for two.
     post_form(
         &h,
@@ -495,6 +534,24 @@ async fn the_rating_of_the_distribution_takes_off_and_shows() {
     };
     assert_eq!(prio("CVE-2026-20002", 1), 20);
     assert_eq!(prio("CVE-2026-10001", 1), 90, "KEV floor");
+    // A KEV CVE that Debian rates "unimportant" is not critical anywhere: no reason for the instant mail, not in
+    // the view "critical", but it keeps its mark.
+    let mut row = rows
+        .iter()
+        .find(|r| r.vuln == "CVE-2026-10001" && r.asset_id == Some(1))
+        .unwrap()
+        .clone();
+    assert!(row.kev_urgent());
+    row.rating = "unimportant".into();
+    assert!(row.kev && !row.kev_urgent());
+    let settings = crate::storage::alerts::Settings {
+        on_kev: true,
+        prio_on: false,
+        cvss_on: false,
+        epss_on: false,
+        ..Default::default()
+    };
+    assert!(crate::alerts::reasons(&settings, &row).is_empty());
     let page = send(&h.app, get("/?sev=low", Some(&admin))).await;
     assert!(page.body.contains("CVE-2026-20002"), "now in the low band");
     let page = send(&h.app, get("/?sel=CVE-2026-20002", Some(&admin))).await;

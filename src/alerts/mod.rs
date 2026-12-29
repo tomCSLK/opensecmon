@@ -44,7 +44,7 @@ pub fn reasons(s: &Settings, r: &Row) -> Vec<Reason> {
     if r.confidence() < s.min_confidence || r.muted() {
         return out;
     }
-    if s.on_kev && r.kev {
+    if s.on_kev && r.kev_urgent() {
         out.push(Reason::Kev);
     }
     let prio = r.prio();
@@ -320,7 +320,7 @@ fn top_hosts(open: &[Row]) -> Vec<HostCount> {
         };
         let (all, critical) = by_host.entry(host).or_default();
         all.push(&r.vuln);
-        if r.kev || r.prio() >= CRITICAL {
+        if r.kev_urgent() || r.prio() >= CRITICAL {
             critical.push(&r.vuln);
         }
     }
@@ -374,7 +374,7 @@ pub async fn build_report(
         let rows: Vec<Row> = matches::rows(pool, &[State::New, State::Seen])
             .await?
             .into_iter()
-            .filter(|r| !r.muted() && (r.kev || r.prio() >= CRITICAL))
+            .filter(|r| !r.muted() && (r.kev_urgent() || r.prio() >= CRITICAL))
             .collect();
         Some(compose::group(&rows, no_reasons))
     } else {
@@ -504,7 +504,8 @@ pub async fn report_round(
     })
 }
 
-/// "Send now" on the settings page: the report as of now, also when it is empty or switched off.
+/// "Send now" on the settings page: the report as of now, also when it is empty or switched off. The next daily
+/// report still covers everything since the last daily one, as if this one had not been sent.
 /// Returns the recipients, or why it failed.
 pub async fn send_report_now(
     pool: &SqlitePool,
@@ -514,7 +515,7 @@ pub async fn send_report_now(
 ) -> Result<std::result::Result<Vec<String>, Msg>> {
     let config = mail_store::load_config(pool, secrets).await?;
     let settings = store::settings(pool).await?;
-    let mut state = store::state(pool).await?;
+    let state = store::state(pool).await?;
     let data = build_report(
         pool,
         &settings,
@@ -526,10 +527,6 @@ pub async fn send_report_now(
     .await?;
     let message = html::report(config.language, tz, &data, &links(&settings));
     let outcome = deliver(pool, &config, Kind::Report, &message, now).await?;
-    if outcome.is_ok() {
-        state.last_report_ms = Some(now);
-        store::save_report_state(pool, &state).await?;
-    }
     Ok(outcome.map(|()| config.recipients))
 }
 

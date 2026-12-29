@@ -43,6 +43,7 @@
         {%- if !a.choices.is_empty() %}
         <fieldset class="field">
           <legend>{{ t.get("triage-for") }}</legend>
+          <input type="hidden" name="choose" value="1">
           {%- for (id, label) in a.choices %}
           <label class="check"><input type="checkbox" name="id" value="{{ id }}" checked> {{ label }}</label>
           {%- endfor %}

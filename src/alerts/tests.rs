@@ -442,13 +442,15 @@ async fn the_report_goes_out_once_a_day_at_its_time() {
     );
     assert_eq!(e.smtp.received().len(), 1);
 
-    // "Send now" sends even an empty report.
+    // "Send now" sends even an empty report and leaves the span of the next daily one alone.
+    let before = store::state(&e.pool).await.unwrap().last_report_ms;
     let sent = send_report_now(&e.pool, &e.secrets, &tz, seven + 2 * DAY_MS + 5 * MIN)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(sent, ["admin@example.org"]);
     assert_eq!(e.smtp.received().len(), 2);
+    assert_eq!(store::state(&e.pool).await.unwrap().last_report_ms, before);
 }
 
 #[tokio::test]

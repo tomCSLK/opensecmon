@@ -123,6 +123,8 @@ struct Open<'a> {
     rows: Vec<&'a Row>,
     prio: i64,
     kev: bool,
+    /// KEV for at least one match where it counts, see [`Row::kev_urgent`].
+    kev_urgent: bool,
     first_seen_ms: i64,
 }
 
@@ -134,10 +136,12 @@ fn open_items(rows: &[Row]) -> Vec<Open<'_>> {
             rows: Vec::new(),
             prio: 0,
             kev: false,
+            kev_urgent: false,
             first_seen_ms: i64::MAX,
         });
         o.prio = o.prio.max(r.prio());
         o.kev |= r.kev;
+        o.kev_urgent |= r.kev_urgent();
         o.first_seen_ms = o.first_seen_ms.min(r.first_seen_ms);
         o.rows.push(r);
     }
@@ -438,7 +442,7 @@ pub async fn page(State(state): State<AppState>, user: CurrentUser) -> Result<Ht
 
     let critical: Vec<&Open> = items
         .iter()
-        .filter(|i| Band::of_prio(i.prio) == Band::Crit || i.kev)
+        .filter(|i| Band::of_prio(i.prio) == Band::Crit || i.kev_urgent)
         .collect();
     let critical_new = critical
         .iter()

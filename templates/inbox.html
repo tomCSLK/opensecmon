@@ -28,6 +28,7 @@
     <form id="bulk" method="post" action="/inbox">
       <input type="hidden" name="csrf_token" value="{{ layout.csrf_token }}">
       <input type="hidden" name="back" value="{{ back }}">
+      <input type="hidden" name="scope" value="list">
     </form>
     <div class="listbar" id="listbar">
       <input type="checkbox" id="selAll" aria-label="{{ t.get("inbox-select-all") }}" hidden>

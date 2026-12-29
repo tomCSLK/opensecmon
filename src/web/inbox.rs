@@ -308,6 +308,8 @@ struct Item<'a> {
     rows: Vec<&'a Row>,
     prio: i64,
     kev: bool,
+    /// KEV for at least one match where it counts, see [`Row::kev_urgent`].
+    kev_urgent: bool,
     first_seen_ms: i64,
 }
 
@@ -323,17 +325,19 @@ fn items<'a>(rows: &'a [Row], f: &Filter, skip: Group, now: i64) -> Vec<Item<'a>
             rows: Vec::new(),
             prio: 0,
             kev: false,
+            kev_urgent: false,
             first_seen_ms: i64::MAX,
         });
         item.prio = item.prio.max(r.prio());
         item.kev |= r.kev;
+        item.kev_urgent |= r.kev_urgent();
         item.first_seen_ms = item.first_seen_ms.min(r.first_seen_ms);
         item.rows.push(r);
     }
     by_vuln
         .into_values()
         .filter(|i| match f.view {
-            View::Critical => Band::of_prio(i.prio) == Band::Crit || i.kev,
+            View::Critical => Band::of_prio(i.prio) == Band::Crit || i.kev_urgent,
             View::New => i.first_seen_ms >= now - DAY_MS,
             _ => true,
         })
@@ -1556,8 +1560,20 @@ pub async fn act(
         }
     };
     let mut ids = matches::ids_of(&state.pool, &vulns, from).await?;
-    if !chosen.is_empty() {
+    // The detail offers the matches one by one; without a tick nothing happens, instead of everything.
+    if !chosen.is_empty() || field("choose") == "1" {
         ids.retain(|id| chosen.contains(id));
+    }
+    // The bulk bar means what the list shows, not the matches on other hosts that the filter leaves out.
+    if field("scope") == "list" {
+        let f = clean_back(field("back"));
+        let shown: BTreeSet<i64> = matches::rows(&state.pool, f.view.states())
+            .await?
+            .iter()
+            .filter(|r| f.row_passes(r, Group::None))
+            .map(|r| r.id)
+            .collect();
+        ids.retain(|id| shown.contains(id));
     }
     if change.state == MatchState::Seen {
         // Reopening: "seen" applies only to new matches in `set_state`; set it directly.

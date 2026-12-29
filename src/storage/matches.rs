@@ -288,8 +288,10 @@ pub async fn sync(
             }
             let evidence = f.evidence.join(",");
             match known.get(&f.vuln) {
-                Some((id, state, auto, _)) => {
-                    let reopen = state == "done" && *auto;
+                Some((id, state, auto, gone)) => {
+                    // Done because it was gone, by itself or by hand, and now it is back: a new match, for the
+                    // inbox as for the mails. "Ignored" is a decision about the vulnerability and stays.
+                    let reopen = state == "done" && (*auto || *gone);
                     if reopen {
                         out.reopened += 1;
                     }
@@ -299,6 +301,9 @@ pub async fn sync(
                              state = CASE WHEN ?8 THEN 'new' ELSE state END,
                              auto = CASE WHEN ?8 THEN 0 ELSE auto END,
                              state_ms = CASE WHEN ?8 THEN ?7 ELSE state_ms END,
+                             first_seen_ms = CASE WHEN ?8 THEN ?7 ELSE first_seen_ms END,
+                             alert = CASE WHEN ?8 THEN '' ELSE alert END,
+                             alert_ms = CASE WHEN ?8 THEN NULL ELSE alert_ms END,
                              rating = ?10
                          WHERE id = ?9",
                     )
@@ -495,6 +500,12 @@ impl Row {
             self.confidence(),
             self.rating(),
         )
+    }
+
+    /// Known to be exploited, and that says something about this match: not when Debian rates the CVE "unimportant"
+    /// (as for the floor of the priority). What counts as critical goes by this, the mark "KEV" by `kev`.
+    pub fn kev_urgent(&self) -> bool {
+        self.kev && self.rating() != Rating::Unimportant
     }
 
     /// Below the priority from which its asset shows matches: left out of the inbox (unless filtered by the
@@ -932,6 +943,28 @@ mod tests {
             ("ignored".into(), false)
         );
         assert_eq!(counts(&pool).await.unwrap().get("ignored"), Some(&1));
+
+        // For the mails and the report it is new again.
+        assert_eq!(new_since(&pool, 12).await.unwrap().len(), 1);
+        // Marked as done by hand, gone and back: open again as well. While it was still found, it stayed done.
+        let done = Change {
+            state: State::Done,
+            until_ms: None,
+            reason: String::new(),
+            note: String::new(),
+        };
+        let ids = ids_of(&pool, &["CVE-2026-1".into()], &[State::New])
+            .await
+            .unwrap();
+        set_alert(&pool, &ids, true, 13).await.unwrap();
+        set_state(&pool, &ids, &done, 13).await.unwrap();
+        let both = [found("CVE-2026-1"), found("CVE-2026-2")];
+        assert_eq!(sync(&pool, s, &both, 13).await.unwrap().reopened, 0);
+        sync(&pool, s, &both[1..], 13).await.unwrap();
+        assert_eq!(state_of(&pool, "CVE-2026-1").await, ("done".into(), false));
+        assert_eq!(sync(&pool, s, &both, 13).await.unwrap().reopened, 1);
+        assert_eq!(state_of(&pool, "CVE-2026-1").await, ("new".into(), false));
+        assert_eq!(unalerted(&pool).await.unwrap().len(), 1);
 
         // Seen only touches new matches; later wakes up.
         assert_eq!(mark_seen(&pool, "CVE-2026-1", 14).await.unwrap(), 1);
