@@ -6,3 +6,9 @@
 # The files are downloaded from https://github.com/tomCSLK/opensecagent/releases/download/<tag>/<file>, checked
 # against the SHA-256 below and against the publisher key in keys/opensecagent.allowed_signers, and only then put
 # into dist/agent/. Without a tag line the image has no packages (the pages of the computers offer only the scripts).
+
+tag=v0.1.3
+c880474009557df8bedd83efb26da8985a902e90a6dcfa4b4be409b77987c038  opensecagent_0.1.3-1_amd64.deb
+6a8bd33cc11ba551ff6318314c3756f2726cc3f1fe8b5b8a1bf074464ae9ec0f  opensecagent_0.1.3-1_amd64.deb.sig
+cf9fc2997e4c1c992ef45109568b00e76633f6d929557f251c270376d6b5a9e9  opensecagent-0.1.3-x64-setup.exe
+361b880d88c1175e97287ed40493cfe582f67653ff8a13e211a09cd8834a0a92  opensecagent-0.1.3-x64-setup.exe.sig
