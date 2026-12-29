@@ -32,6 +32,7 @@ use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tower::ServiceExt;
+use tower_http::timeout::TimeoutBody;
 
 /// Validity of a generated certificate.
 const VALID_DAYS: i64 = 10 * 365;
@@ -39,6 +40,10 @@ const VALID_DAYS: i64 = 10 * 365;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time a client gets to send the request headers (against connections that are opened and left idle).
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest pause between two parts of a request body (against requests that stop in the middle).
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connections served at the same time; below the usual limit of 1024 open files, which the database needs too.
+const MAX_CONNECTIONS: usize = 512;
 /// Open requests may finish this long after shutdown begins.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// First byte of a TLS connection (handshake record).
@@ -145,9 +150,12 @@ pub fn generate(
     let key = KeyPair::generate().map_err(gen_err)?;
     let cert = params.self_signed(&key).map_err(gen_err)?;
 
-    // The key first: a certificate without its key would block the next attempt.
+    // One without the other would block the next attempt: what this run wrote goes again if it fails.
     write_new(key_path, key.serialize_pem().as_bytes(), 0o600)?;
-    write_new(cert_path, cert.pem().as_bytes(), 0o644)?;
+    if let Err(e) = write_new(cert_path, cert.pem().as_bytes(), 0o644) {
+        let _ = fs::remove_file(key_path);
+        return Err(e);
+    }
     Ok(Generated {
         names: names.to_vec(),
         fingerprint: fingerprint(cert.der()),
@@ -261,11 +269,17 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) {
     let acceptor = TlsAcceptor::from(tls);
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let graceful = GracefulShutdown::new();
     tokio::pin!(shutdown);
     loop {
-        let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
+        // Without a free slot further connections wait in the queue of the system.
+        let next = async {
+            let slot = Arc::clone(&slots).acquire_owned().await;
+            (slot, listener.accept().await)
+        };
+        let (slot, accepted) = tokio::select! {
+            next = next => next,
             () = &mut shutdown => break,
         };
         let (stream, peer) = match accepted {
@@ -281,6 +295,7 @@ pub async fn serve(
         let app = app.clone();
         let watcher = graceful.watcher();
         tokio::spawn(async move {
+            let _slot = slot;
             handle(stream, peer, acceptor, app, watcher).await;
         });
     }
@@ -332,7 +347,7 @@ async fn handle(
     };
     let service = app.map_request(move |mut request: Request<Incoming>| {
         request.extensions_mut().insert(ConnectInfo(peer));
-        request
+        request.map(|body| Body::new(TimeoutBody::new(BODY_TIMEOUT, body)))
     });
     let connection =
         builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
@@ -493,6 +508,15 @@ mod tests {
         let mut out = Vec::new();
         let _ = stream.read_to_end(&mut out).await;
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn a_failed_attempt_leaves_no_key_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), "").unwrap();
+        let (cert, key) = (dir.path().join("file/cert.pem"), dir.path().join("key.pem"));
+        assert!(generate(&cert, &key, &names(&["localhost"])).is_err());
+        assert!(!key.exists());
     }
 
     #[tokio::test]
