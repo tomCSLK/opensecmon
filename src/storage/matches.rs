@@ -488,7 +488,13 @@ impl Row {
             kev_floor: self.kev_floor,
             ..crate::storage::prio::Weights::default()
         };
-        w.floored(self.base, self.penalty, self.kev, self.confidence())
+        w.floored(
+            self.base,
+            self.penalty,
+            self.kev,
+            self.confidence(),
+            self.rating(),
+        )
     }
 
     /// Below the priority from which its asset shows matches: left out of the inbox (unless filtered by the
@@ -649,7 +655,8 @@ const MATCH_PRIO_SQL: &str = concat!(
     " - ",
     rating_penalty_sql!(),
     ", 0),
-        CASE WHEN c.kev_added IS NOT NULL AND m.confidence != 'low' THEN p.kev_floor ELSE 0 END)"
+        CASE WHEN c.kev_added IS NOT NULL AND m.confidence != 'low' AND m.rating != 'unimportant'
+             THEN p.kev_floor ELSE 0 END)"
 );
 
 /// The open matches of one asset (muted ones left out).
@@ -960,7 +967,8 @@ mod tests {
         sqlx::raw_sql(
             "INSERT INTO cves (id, state, prio, kev_added) VALUES
                ('CVE-1', 'published', 90, NULL), ('CVE-2', 'published', 70, NULL),
-               ('CVE-3', 'published', 40, '2026-01-01'), ('CVE-4', 'published', 60, NULL);
+               ('CVE-3', 'published', 40, '2026-01-01'), ('CVE-4', 'published', 60, NULL),
+               ('CVE-5', 'published', 90, '2026-01-01');
              INSERT INTO assets (id, kind, product, product_name, min_prio, created_ms, updated_ms) VALUES
                (1, 'package', 'linux', 'linux', 65, 0, 0), (2, 'software', 'b', 'B', 0, 0, 0);",
         )
@@ -977,7 +985,8 @@ mod tests {
             base_prio: 0,
             rating: crate::storage::matches::Rating::None,
         };
-        // On the kernel: 90 shows, 70 medium (60) is muted, KEV 40 high is lifted to 90, 60 is muted.
+        // On the kernel: 90 shows, 70 medium (60) is muted, KEV 40 high is lifted to 90, 60 is muted, and so
+        // is a KEV CVE that Debian rates "unimportant" (90 - 30).
         sync(
             &pool,
             Subject::Asset(1),
@@ -986,6 +995,10 @@ mod tests {
                 found("CVE-2", Confidence::Medium),
                 found("CVE-3", Confidence::High),
                 found("CVE-4", Confidence::High),
+                Found {
+                    rating: Rating::Unimportant,
+                    ..found("CVE-5", Confidence::High)
+                },
             ],
             1,
         )

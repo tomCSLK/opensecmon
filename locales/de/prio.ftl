@@ -29,5 +29,5 @@ prio-error-order = Niedriges Vertrauen darf nicht weniger abziehen als mittleres
 prio-ratings = Abzug je Einstufung der Distribution
 prio-unimportant = Unwichtig
 prio-minor = Gering
-prio-ratings-hint = Punkte, die ein Treffer eines Pakets verliert, Standard { $unimportant } und { $minor }. „Unwichtig“: Debian „unimportant“, Ubuntu „negligible“. „Gering“: Debian „low“ oder kein Sicherheitsupdate geplant (no-dsa, postponed, ignored), Ubuntu „low“. KEV-Schwachstellen bleiben auf der KEV-Untergrenze.
+prio-ratings-hint = Punkte, die ein Treffer eines Pakets verliert, Standard { $unimportant } und { $minor }. „Unwichtig“: Debian „unimportant“, Ubuntu „negligible“. „Gering“: Debian „low“ oder kein Sicherheitsupdate geplant (no-dsa, postponed, ignored), Ubuntu „low“. KEV-Schwachstellen bleiben auf der KEV-Untergrenze, außer Debian stuft sie als „unimportant“ ein (dann sind Debians Pakete nicht gefährdet).
 prio-error-rating-order = „Unwichtig“ darf nicht weniger abziehen als „Gering“.

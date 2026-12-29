@@ -29,5 +29,5 @@ prio-error-order = Low confidence must not deduct less than medium.
 prio-ratings = Deduction by the distribution's rating
 prio-unimportant = Unimportant
 prio-minor = Minor
-prio-ratings-hint = Points a match of a package loses, default { $unimportant } and { $minor }. “Unimportant”: Debian “unimportant”, Ubuntu “negligible”. “Minor”: Debian “low” or no security update planned (no-dsa, postponed, ignored), Ubuntu “low”. KEV vulnerabilities stay at the KEV floor.
+prio-ratings-hint = Points a match of a package loses, default { $unimportant } and { $minor }. “Unimportant”: Debian “unimportant”, Ubuntu “negligible”. “Minor”: Debian “low” or no security update planned (no-dsa, postponed, ignored), Ubuntu “low”. KEV vulnerabilities stay at the KEV floor, unless Debian rates them “unimportant” (its packages are then not at risk).
 prio-error-rating-order = “Unimportant” must not deduct less than “Minor”.

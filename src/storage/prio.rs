@@ -62,8 +62,6 @@ impl Weights {
         sum.max(floor).round() as i64
     }
 
-    /// The priority of a match: that of its vulnerability less what the confidence and the rating of the
-    /// distribution take off; a match of medium or high confidence of a KEV CVE stays at the KEV floor.
     /// Describes the weights for the key of the instant mail (a change takes the current matches as known).
     pub fn key(&self) -> String {
         format!(
@@ -78,15 +76,26 @@ impl Weights {
         )
     }
 
+    /// The priority of a match: that of its vulnerability less what the confidence and the rating of the
+    /// distribution take off; see [`Self::floored`] for KEV.
     pub fn match_prio(&self, base: i64, kev: bool, confidence: Confidence, rating: Rating) -> i64 {
         let penalty = self.penalty(confidence) + self.rating_penalty(rating);
-        self.floored(base, penalty, kev, confidence)
+        self.floored(base, penalty, kev, confidence, rating)
     }
 
-    /// `base` less `penalty`, at least 0, and for a KEV CVE of medium or high confidence at least the floor.
-    pub fn floored(&self, base: i64, penalty: i64, kev: bool, confidence: Confidence) -> i64 {
+    /// `base` less `penalty`, at least 0, and for a KEV CVE of medium or high confidence at least the floor. Not
+    /// when Debian rates it "unimportant": by its definition the packages it builds are then not at risk, however
+    /// much the CVE is exploited elsewhere.
+    pub fn floored(
+        &self,
+        base: i64,
+        penalty: i64,
+        kev: bool,
+        confidence: Confidence,
+        rating: Rating,
+    ) -> i64 {
         let p = (base - penalty).max(0);
-        if kev && confidence >= Confidence::Medium {
+        if kev && confidence >= Confidence::Medium && rating != Rating::Unimportant {
             p.max(self.kev_floor)
         } else {
             p
@@ -225,6 +234,10 @@ mod tests {
         assert_eq!(w.match_prio(80, false, Confidence::Low, Rating::None), 55);
         assert_eq!(w.match_prio(90, true, Confidence::Medium, Rating::None), 90);
         assert_eq!(w.match_prio(90, true, Confidence::Low, Rating::None), 65);
+        let high = |rating| w.match_prio(90, true, Confidence::High, rating);
+        assert_eq!(high(Rating::Unimportant), 60, "Debian: not at risk");
+        assert_eq!(high(Rating::Negligible), 90);
+        assert_eq!(high(Rating::NoDsa), 90);
         let w = Weights {
             penalty_medium: 0,
             kev_floor: 100,
