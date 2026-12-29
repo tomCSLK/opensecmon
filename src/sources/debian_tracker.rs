@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 
@@ -164,6 +164,14 @@ pub async fn run(ctx: &Context, state: &SourceState) -> anyhow::Result<Success> 
         .await
         .map_err(|e| anyhow!("reading the tracker data stopped: {e}"))?
         .map_err(|e| anyhow!(e))?;
+    // What is missing from the data is removed; a cut or empty file must not take most of it away.
+    let known = distros::tracker_count(&ctx.pool).await?;
+    if i64::try_from(rows.len()).unwrap_or(i64::MAX) * 2 < known {
+        bail!(
+            "the tracker data has only {} entries, {known} are known; nothing changed",
+            rows.len()
+        );
+    }
     ctx.progress.add(rows.len() as u64);
     let replaced = distros::replace_tracker(&ctx.pool, rows).await?;
     let count = distros::tracker_count(&ctx.pool).await?;
@@ -183,7 +191,7 @@ pub async fn run(ctx: &Context, state: &SourceState) -> anyhow::Result<Success> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::http_client::testserver::{gzip, listen, ok_with, serve_on, status};
+    use crate::http_client::testserver::{gzip, listen, ok, ok_with, serve_on, status};
     use crate::sources::testutil::{context, state};
     use crate::sources::{SourceId, Sources};
 
@@ -269,6 +277,7 @@ pub(crate) mod tests {
                     &gzip(TRACKER.as_bytes()),
                 ),
                 status(304, ""),
+                ok(b"{}"),
             ],
         );
         sources.run(SourceId::DebianTracker).await;
@@ -282,5 +291,10 @@ pub(crate) mod tests {
         let s = state(&ctx, SourceId::DebianTracker).await;
         assert_eq!(s.last_error, None);
         assert_eq!(s.item_count, Some(3));
+        // An empty file does not take the entries away.
+        sources.run(SourceId::DebianTracker).await;
+        let s = state(&ctx, SourceId::DebianTracker).await;
+        assert!(s.last_error.unwrap_or_default().contains("nothing changed"));
+        assert_eq!(distros::tracker_count(&ctx.pool).await.unwrap(), 3);
     }
 }

@@ -43,6 +43,21 @@ struct Cursor {
     years: Vec<i16>,
     #[serde(default)]
     modified_sha256: String,
+    /// When the yearly feeds were started over after a long pause; `None` once a run succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restarted_ms: Option<i64>,
+}
+
+impl Cursor {
+    /// After a long pause the modified feed no longer covers the gap: the yearly feeds are loaded again. A run
+    /// that fails half way goes on where it stopped instead of starting over, unless that is too long ago as well.
+    fn restart_if_stale(&mut self, last_success_ms: Option<i64>, now_ms: i64) {
+        let long_ago = |ms: i64| now_ms - ms > MODIFIED_SPAN_MS;
+        if last_success_ms.is_some_and(long_ago) && self.restarted_ms.is_none_or(long_ago) {
+            self.years.clear();
+            self.restarted_ms = Some(now_ms);
+        }
+    }
 }
 
 /// The `.meta` file of a feed.
@@ -351,21 +366,22 @@ pub async fn run(ctx: &Context, state: &SourceState) -> anyhow::Result<Success> 
         .as_deref()
         .and_then(|c| serde_json::from_str(c).ok())
         .unwrap_or_default();
-    // After a long pause the modified feed no longer covers the gap: load the yearly feeds again.
-    let stale = state
-        .last_success_ms
-        .is_some_and(|ms| now_ms() - ms > MODIFIED_SPAN_MS);
-    if stale {
-        cursor.years.clear();
-    }
-    let this_year = jiff::Zoned::now().year();
+    cursor.restart_if_stale(state.last_success_ms, now_ms());
+    let this_year = this_year();
     let (mut new, mut changed) = (0, 0);
     for year in FIRST_YEAR..=this_year {
         if cursor.years.contains(&year) {
             continue;
         }
         let name = format!("nvdcve-2.0-{year}");
-        let (n, c, _) = apply_feed(ctx, &name, None).await?;
+        let (n, c, _) = match apply_feed(ctx, &name, None).await {
+            // The feed of a new year appears some time after New Year; until then the modified feed has its CVEs.
+            Err(e) if year == this_year && is_missing(&e) => {
+                tracing::info!(year, "the NVD has no feed for this year yet");
+                continue;
+            }
+            r => r?,
+        };
         new += n;
         changed += c;
         cursor.years.push(year);
@@ -379,6 +395,7 @@ pub async fn run(ctx: &Context, state: &SourceState) -> anyhow::Result<Success> 
     if let Some(meta) = meta {
         cursor.modified_sha256 = meta.sha256;
     }
+    cursor.restarted_ms = None;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nvd_cves")
         .fetch_one(&ctx.pool)
         .await?;
@@ -392,6 +409,20 @@ pub async fn run(ctx: &Context, state: &SourceState) -> anyhow::Result<Success> 
         changed,
         warning: None,
     })
+}
+
+fn this_year() -> i16 {
+    jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .year()
+}
+
+/// Whether the server answered that the file does not exist.
+fn is_missing(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<http_client::HttpError>(),
+        Some(http_client::HttpError::Status(404))
+    )
 }
 
 /// Loads one feed unless its hash equals `known_sha256`. Returns new and changed entries and the meta of
@@ -679,11 +710,65 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_feed_of_the_current_year_does_not_stop_the_run() {
+        let empty = br#"{"vulnerabilities": []}"#;
+        let empty_gz = gzip(empty);
+        let missing =
+            || b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let mut responses = Vec::new();
+        for _ in FIRST_YEAR..this_year() {
+            responses.push(ok(meta(empty).as_bytes()));
+            responses.push(ok(&empty_gz));
+        }
+        responses.push(missing());
+        responses.push(ok(meta(FEED.as_bytes()).as_bytes()));
+        responses.push(ok(&gzip(FEED.as_bytes())));
+        // The next run asks for the year again. A missing modified feed is an error.
+        responses.push(missing());
+        responses.push(missing());
+        let (addr, _requests) = serve_and_record(responses).await;
+        let (ctx, _dir) = context(&format!("http://{addr}")).await;
+        let sources = Sources::new(
+            ctx.pool.clone(),
+            ctx.work_dir.clone(),
+            (*ctx.endpoints).clone(),
+            false,
+        );
+        sources.run(SourceId::Nvd).await;
+        let s = state(&ctx, SourceId::Nvd).await;
+        assert_eq!((s.last_error, s.item_count), (None, Some(2)));
+        let cursor: Cursor = serde_json::from_str(&s.cursor.unwrap()).unwrap();
+        assert_eq!(cursor.years.last(), Some(&(this_year() - 1)));
+        sources.run(SourceId::Nvd).await;
+        let s = state(&ctx, SourceId::Nvd).await;
+        assert!(s.last_error.unwrap_or_default().contains("404"));
+    }
+
+    #[test]
+    fn a_long_pause_starts_the_yearly_feeds_over_only_once() {
+        let day = 86_400_000;
+        let mut c = Cursor {
+            years: vec![2002, 2003],
+            ..Cursor::default()
+        };
+        c.restart_if_stale(Some(0), 6 * day);
+        assert_eq!(c.years.len(), 2, "the modified feed still covers the gap");
+        c.restart_if_stale(Some(0), 10 * day);
+        assert!(c.years.is_empty());
+        // The run failed after the first year; the next attempt goes on.
+        c.years.push(2002);
+        c.restart_if_stale(Some(0), 11 * day);
+        assert_eq!(c.years, [2002]);
+        c.restart_if_stale(Some(0), 18 * day);
+        assert!(c.years.is_empty(), "the first year is too old again");
+    }
+
+    #[tokio::test]
     async fn the_first_run_loads_every_year_then_only_changes() {
         let gz = gzip(FEED.as_bytes());
         let empty = br#"{"vulnerabilities": []}"#;
         let empty_gz = gzip(empty);
-        let this_year = jiff::Zoned::now().year();
+        let this_year = this_year();
         let years = usize::try_from(this_year - FIRST_YEAR + 1).unwrap();
         let mut responses = Vec::new();
         // Yearly feeds: the first has the entries, the others are empty.
