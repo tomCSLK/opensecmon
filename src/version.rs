@@ -9,8 +9,9 @@ use std::cmp::Ordering;
 pub enum Scheme {
     /// Debian and Ubuntu packages: `[epoch:]upstream[-revision]`.
     Deb,
-    /// Everything else: compared like the upstream part of a Debian version, ignoring case and a leading
-    /// "v".
+    /// Everything else: first the numbers in front ("8.20.0" is "8.20"), then the rest like the upstream part of a
+    /// Debian version; a pre-release ("1.0-rc1", "1.0beta2") comes before its release. Case and a leading "v" do
+    /// not matter.
     Generic,
 }
 
@@ -20,7 +21,13 @@ pub fn compare(scheme: Scheme, a: &str, b: &str) -> Ordering {
         Scheme::Deb => compare_deb(a, b),
         Scheme::Generic => {
             let (a, b) = (generic_form(a), generic_form(b));
-            verrevcmp(a.as_bytes(), b.as_bytes())
+            let ((a, a_rest), (b, b_rest)) = (split_numbers(&a), split_numbers(&b));
+            let (a_all, b_all) = (is_wildcard(a_rest), is_wildcard(b_rest));
+            if a_all || b_all {
+                return compare_wildcards((&a, a_all), (&b, b_all));
+            }
+            compare_numbers(&a, &b)
+                .then_with(|| verrevcmp(suffix(a_rest).as_bytes(), suffix(b_rest).as_bytes()))
         }
     }
 }
@@ -45,6 +52,92 @@ fn generic_form(text: &str) -> String {
         .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
         .unwrap_or(word);
     word.to_ascii_lowercase()
+}
+
+/// "16.*" and "5.x", as records write the end of a branch ("lessThan": "16.*").
+fn is_wildcard(rest: &str) -> bool {
+    matches!(rest, ".*" | ".x" | "*")
+}
+
+/// A wildcard comes after every version of its branch: "16.6.2" < "16.*" < "17".
+fn compare_wildcards(a: (&[&str], bool), b: (&[&str], bool)) -> Ordering {
+    let common = match (a.1, b.1) {
+        (true, true) => a.0.len().min(b.0.len()),
+        (true, false) => a.0.len(),
+        _ => b.0.len(),
+    };
+    let front = |list: &[&str]| -> usize { list.len().min(common) };
+    compare_numbers(&a.0[..front(a.0)], &b.0[..front(b.0)]).then_with(|| match (a.1, b.1) {
+        (true, true) => b.0.len().cmp(&a.0.len()),
+        (true, false) => Ordering::Greater,
+        _ => Ordering::Less,
+    })
+}
+
+/// Whether a product version is a pre-release ("7.0.0beta2").
+fn is_pre_release(version: &str) -> bool {
+    suffix(split_numbers(&generic_form(version)).1).starts_with('~')
+}
+
+/// The numbers in front of a product version ("4.0.1" of "4.0.1-rc2") and what follows them.
+fn split_numbers(version: &str) -> (Vec<&str>, &str) {
+    let mut numbers = Vec::new();
+    let mut rest = version;
+    loop {
+        let next = match numbers.is_empty() {
+            true => rest,
+            false => match rest.strip_prefix('.') {
+                Some(r) => r,
+                None => break,
+            },
+        };
+        let digits = next.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            break;
+        }
+        numbers.push(&next[..digits]);
+        rest = &next[digits..];
+    }
+    (numbers, rest)
+}
+
+/// Compares by value; a missing number counts as 0. The numbers may be longer than any integer type.
+fn compare_numbers(a: &[&str], b: &[&str]) -> Ordering {
+    let number = |list: &[&str], i: usize| -> String {
+        list.get(i)
+            .map(|n| n.trim_start_matches('0').to_owned())
+            .unwrap_or_default()
+    };
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (number(a, i), number(b, i));
+        let o = x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// What follows the numbers, in the form [`verrevcmp`] orders right: a pre-release gets the `~` that sorts before
+/// the end, words that only say "released" go.
+fn suffix(rest: &str) -> String {
+    let word_start = rest.strip_prefix(['-', '.', '_']).unwrap_or(rest);
+    let letters = word_start
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    let (word, after) = word_start.split_at(letters);
+    let separated = word_start.len() < rest.len();
+    match word {
+        "alpha" | "beta" | "rc" | "cr" | "dev" | "pre" | "preview" | "snapshot" | "nightly"
+        | "milestone" => format!("~{word_start}"),
+        // Milestones as Spring names them: "6.0.0-M3".
+        "m" if separated && after.starts_with(|c: char| c.is_ascii_digit()) => {
+            format!("~{word_start}")
+        }
+        "final" | "ga" | "release" if separated && after.is_empty() => String::new(),
+        _ => rest.to_owned(),
+    }
 }
 
 /// A Debian version split into its parts.
@@ -162,12 +255,28 @@ impl Range {
         let after_start = self.start.as_ref().is_none_or(|b| {
             let o = compare(scheme, version, &b.version);
             o == Ordering::Greater || (b.inclusive && o == Ordering::Equal)
-        });
+        }) || self.starts_with_pre_release(scheme, version);
         let before_end = self.end.as_ref().is_none_or(|b| {
             let o = compare(scheme, version, &b.version);
             o == Ordering::Less || (b.inclusive && o == Ordering::Equal)
         });
         after_start && before_end
+    }
+
+    /// Records name the first release of a branch (">= 7.0.0, < 7.0.4"); its pre-releases ("7.0.0beta2") have the
+    /// flaw as well. Not for a single version and not if the range itself starts with a pre-release.
+    fn starts_with_pre_release(&self, scheme: Scheme, version: &str) -> bool {
+        let Some(start) = self.start.as_ref().filter(|b| b.inclusive) else {
+            return false;
+        };
+        scheme == Scheme::Generic
+            && self.end.as_ref().is_none_or(|e| e.version != start.version)
+            && is_pre_release(version)
+            && !is_pre_release(&start.version)
+            && compare_numbers(
+                &split_numbers(&generic_form(version)).0,
+                &split_numbers(&generic_form(&start.version)).0,
+            ) == Ordering::Equal
     }
 }
 
@@ -228,6 +337,48 @@ mod tests {
         assert_eq!(g("8.20", "8.2"), Greater);
         assert_eq!(g("8.20 (build 1)", "8.20"), Equal);
         assert_eq!(g("", "1"), Less);
+        // Missing numbers are 0.
+        assert_eq!(g("8.20.0", "8.20"), Equal);
+        assert_eq!(g("3.0", "3.0.0"), Equal);
+        assert_eq!(g("26.00", "26.0"), Equal);
+        assert_eq!(g("3.0.1", "3.0"), Greater);
+        assert_eq!(g("2.0", "10"), Less);
+        assert_eq!(g("1.0p1", "1.0.1"), Less);
+        assert_eq!(g("1.0.0-1", "1.0.1"), Less);
+        assert_eq!(g("1.0.0_1", "1.0.1"), Less);
+        assert_eq!(g("9.0p1", "9.0"), Greater);
+        assert_eq!(
+            g("99999999999999999999999.1", "99999999999999999999999.2"),
+            Less
+        );
+        // Pre-releases come before the release.
+        for pre in [
+            "1.0-rc1",
+            "1.0rc1",
+            "1.0.0-beta.2",
+            "1.0.alpha3",
+            "1.0-M2",
+            "1.0-SNAPSHOT",
+        ] {
+            assert_eq!(g(pre, "1.0"), Less, "{pre}");
+            assert_eq!(g(pre, "1.0.0"), Less, "{pre}");
+            assert_eq!(g(pre, "0.9.9"), Greater, "{pre}");
+        }
+        assert_eq!(g("1.0-beta.2", "1.0-beta.10"), Less);
+        assert_eq!(g("1.0-beta3", "1.0-rc1"), Less);
+        assert_eq!(g("4.1.100.Final", "4.1.100"), Equal);
+        assert_eq!(g("1.0.2m", "1.0.2"), Greater, "a letter release of OpenSSL");
+        assert_eq!(g("2023update10", "2023"), Greater);
+        // The end of a branch as a wildcard.
+        assert_eq!(g("16.6.2", "16.*"), Less);
+        assert_eq!(g("16", "16.*"), Less);
+        assert_eq!(g("16.0-rc1", "16.x"), Less);
+        assert_eq!(g("17.0", "16.*"), Greater);
+        assert_eq!(g("16.*", "17.0.1"), Less);
+        assert_eq!(g("11.4.11", "11.4.*"), Less);
+        assert_eq!(g("11.5", "11.4.*"), Greater);
+        assert_eq!(g("11.4.*", "11.*"), Less);
+        assert_eq!(g("11.4.*", "11.4.x"), Equal);
         assert!(is_version(Scheme::Generic, "v3"));
         assert!(!is_version(Scheme::Generic, "*"));
         assert!(!is_version(Scheme::Generic, "-"));
@@ -252,6 +403,25 @@ mod tests {
         assert!(!r.contains(Scheme::Generic, "9.8p1"));
         assert!(!r.contains(Scheme::Generic, "8.4"));
         assert!(Range::default().contains(Scheme::Generic, "1"));
+        let bound = |v: &str, inclusive| {
+            Some(Bound {
+                version: v.into(),
+                inclusive,
+            })
+        };
+        let first = Range {
+            start: bound("7.0.0", true),
+            end: bound("7.0.4", false),
+        };
+        assert!(first.contains(Scheme::Generic, "7.0.0beta2"));
+        assert!(!first.contains(Scheme::Generic, "6.4.9"));
+        assert!(!Range::exact("7.0.0").contains(Scheme::Generic, "7.0.0beta2"));
+        let from_beta = Range {
+            start: bound("7.0.0-beta3", true),
+            end: bound("7.0.4", false),
+        };
+        assert!(!from_beta.contains(Scheme::Generic, "7.0.0-beta2"));
+        assert!(from_beta.contains(Scheme::Generic, "7.0.0-rc1"));
         assert!(Range::exact("1.0").contains(Scheme::Deb, "1.0-0"));
         assert!(!Range::exact("1.0").contains(Scheme::Deb, "1.0-1"));
     }
