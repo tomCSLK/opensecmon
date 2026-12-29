@@ -360,6 +360,14 @@ pub async fn update_offered(pool: &SqlitePool, id: i64, now_ms: i64) -> Result<(
     Ok(())
 }
 
+/// The software a report names beside the packages.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Entries<'a> {
+    pub items: &'a [crate::inventory::items::Item],
+    /// The types the computer could not list this time: what is known of them stays.
+    pub incomplete: &'a [crate::inventory::items::ItemType],
+}
+
 /// Stores a full report: the packages as the computer's assets (as for a host read over SSH), its system, and
 /// as entries the snaps and Flatpaks of the listing and the `items` of the report (assets by the rules).
 /// `None` if the token was revoked or the computer removed in the meantime (nothing is stored then).
@@ -367,7 +375,7 @@ pub async fn store_report(
     pool: &SqlitePool,
     d: &AgentDevice,
     listing: &Listing,
-    entries: &[crate::inventory::items::Item],
+    entries: &Entries<'_>,
     info: &ReportInfo,
     now_ms: i64,
 ) -> Result<Option<PackageSync>> {
@@ -417,8 +425,9 @@ pub async fn store_report(
     )
     .await?;
     let all: Vec<crate::inventory::items::Item> =
-        listing.items.iter().chain(entries).cloned().collect();
-    crate::storage::items::replace(&mut tx, &d.origin_ref(), &all).await?;
+        listing.items.iter().chain(entries.items).cloned().collect();
+    let keep = [&listing.incomplete[..], entries.incomplete].concat();
+    crate::storage::items::replace(&mut tx, &d.origin_ref(), &all, &keep).await?;
     let software =
         crate::storage::items::sync_origin(&mut tx, &d.origin_ref(), &d.name, now_ms).await?;
     sync.merge(software);
@@ -433,7 +442,7 @@ pub async fn store_windows(
     pool: &SqlitePool,
     d: &AgentDevice,
     system: &crate::inventory::windows::WindowsSystem,
-    entries: &[crate::inventory::items::Item],
+    entries: &Entries<'_>,
     info: &ReportInfo,
     now_ms: i64,
 ) -> Result<Option<PackageSync>> {
@@ -467,10 +476,10 @@ pub async fn store_windows(
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    let mut list = Vec::with_capacity(entries.len() + 1);
+    let mut list = Vec::with_capacity(entries.items.len() + 1);
     list.push(crate::inventory::items::Item::os(system));
-    list.extend(entries.iter().cloned());
-    crate::storage::items::replace(&mut tx, &d.origin_ref(), &list).await?;
+    list.extend(entries.items.iter().cloned());
+    crate::storage::items::replace(&mut tx, &d.origin_ref(), &list, entries.incomplete).await?;
     let mut sync =
         crate::storage::items::sync_origin(&mut tx, &d.origin_ref(), &d.name, now_ms).await?;
     sync.removed += removed as usize;

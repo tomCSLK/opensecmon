@@ -287,10 +287,16 @@ async fn read_inner(
                 format!("exit status {code}: {text}")
             }));
         }
-        None if out.is_empty() => {
-            return Err(SshError::Command(clean(&String::from_utf8_lossy(&err))));
+        // Without a status the command did not end by itself: the connection was cut or the command was killed.
+        // What arrived may be only the beginning of the list, and missing packages would count as removed.
+        None => {
+            let text = clean(&String::from_utf8_lossy(&err));
+            return Err(SshError::Command(if text.is_empty() {
+                "the connection ended before the command did".to_owned()
+            } else {
+                text
+            }));
         }
-        None => {}
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
@@ -367,6 +373,30 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, SshError::Auth);
+    }
+
+    #[tokio::test]
+    async fn output_without_an_exit_status_is_not_taken_as_the_whole_list() {
+        let client_key = generate_key();
+        let server = testserver::start(
+            &public_line(&client_key),
+            testserver::Reply::Cut(
+                "ID=debian\nVERSION_ID=13\n---\nii \tbash\t5.2-1\tbash\t5.2-1\n",
+            ),
+        )
+        .await;
+        let target = Target {
+            address: "127.0.0.1".to_owned(),
+            port: server.port,
+            username: "x".to_owned(),
+        };
+        let err = read(&target, &client_key, Some(&server.host_key))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SshError::Command("the connection ended before the command did".to_owned())
+        );
     }
 
     #[tokio::test]

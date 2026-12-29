@@ -432,7 +432,13 @@ pub async fn apply_listing(
         now_ms,
     )
     .await?;
-    crate::storage::items::replace(&mut tx, &h.origin_ref(), &listing.items).await?;
+    crate::storage::items::replace(
+        &mut tx,
+        &h.origin_ref(),
+        &listing.items,
+        &listing.incomplete,
+    )
+    .await?;
     sync.merge(
         crate::storage::items::sync_origin(&mut tx, &h.origin_ref(), &h.name, now_ms).await?,
     );
@@ -689,6 +695,10 @@ pub async fn store_onm_devices(
     devices: &[OnmDevice],
     now_ms: i64,
 ) -> Result<()> {
+    // An opennetmon without a single device is a fresh or broken one; the decisions about the known ones stay.
+    if devices.is_empty() {
+        return Ok(());
+    }
     let mut tx = crate::storage::write_tx(pool).await?;
     for d in devices {
         sqlx::query(
@@ -784,6 +794,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_answer_of_opennetmon_keeps_the_decisions() {
+        let (pool, _dir) = pool().await;
+        let device = |id: i64| OnmDevice {
+            id,
+            name: format!("switch{id}"),
+            address: String::new(),
+            sys_descr: String::new(),
+            sys_object_id: String::new(),
+            vendor_name: String::new(),
+            product_name: String::new(),
+            version: String::new(),
+            kind: "hardware".into(),
+            rule: String::new(),
+            sure: false,
+            state: "new".into(),
+            asset_id: None,
+            seen_ms: 0,
+        };
+        store_onm_devices(&pool, &[device(1), device(2)], 1)
+            .await
+            .unwrap();
+        set_onm_state(&pool, 1, "skipped", None).await.unwrap();
+        store_onm_devices(&pool, &[], 2).await.unwrap();
+        let left = onm_devices(&pool).await.unwrap();
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().any(|d| d.state == "skipped"));
+        store_onm_devices(&pool, &[device(1)], 3).await.unwrap();
+        assert_eq!(onm_devices(&pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn kernel_packages_start_muted_below_high() {
         let (pool, _dir) = pool().await;
         let input = HostInput {
@@ -802,6 +843,7 @@ mod tests {
              ii \tbash\t5.2.37-2\tbash\t5.2.37-2\n\
              ii \tlinux-image-6.12.38+deb13-amd64\t6.12.38-1\tlinux-signed-amd64\t6.12.38-1\n\
              ii \tlinux-image-amd64\t6.12.38-1\tlinux\t6.12.38-1\n\
+             ii \tlinux-image-6.1.0-39-amd64\t6.1.148-1\tlinux-signed-6.1-amd64\t6.1.148+1\n\
              ii \tfirmware-linux-free\t20241210-2\tlinux-firmware\t20241210-2\n",
         )
         .unwrap();
@@ -816,8 +858,8 @@ mod tests {
             vec![
                 ("bash".to_owned(), 0),
                 ("linux".to_owned(), 65),
+                ("linux-6.1".to_owned(), 65),
                 ("linux-firmware".to_owned(), 0),
-                ("linux-signed-amd64".to_owned(), 65),
             ]
         );
     }

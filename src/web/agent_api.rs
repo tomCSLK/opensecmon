@@ -234,6 +234,9 @@ struct ReportBody {
     dpkg: Option<String>,
     #[serde(default)]
     items: Vec<ItemBody>,
+    /// Types of `items` the computer could not list this time.
+    #[serde(default)]
+    incomplete: Vec<String>,
 }
 
 /// An entry of `items`. Fields of the wrong kind make the report invalid; unknown types are skipped.
@@ -317,6 +320,7 @@ struct FullReport {
     can_update: Option<bool>,
     update_error: Option<String>,
     items: Vec<Item>,
+    incomplete: Vec<ItemType>,
     /// Entries that were skipped (unknown type, no id).
     items_skipped: usize,
 }
@@ -340,6 +344,7 @@ fn parse_report(form: Form, body: Vec<u8>) -> Result<Parsed, ApiError> {
             can_update: None,
             update_error: None,
             items: Vec::new(),
+            incomplete: Vec::new(),
             items_skipped: 0,
         })));
     }
@@ -367,6 +372,12 @@ fn parse_report(form: Form, body: Vec<u8>) -> Result<Parsed, ApiError> {
         )));
     }
     let (items, items_skipped) = read_items(b.items);
+    let incomplete: Vec<ItemType> = b
+        .incomplete
+        .iter()
+        .take(20)
+        .filter_map(|t| ItemType::parse_sent(t))
+        .collect();
     let agent_name = optional(agent.name, "agent.name", 64)?;
     let agent_version = optional(agent.version, "agent.version", 64)?;
     let arch = optional(os.arch, "os.arch", 20)?;
@@ -401,6 +412,7 @@ fn parse_report(form: Form, body: Vec<u8>) -> Result<Parsed, ApiError> {
                 can_update,
                 update_error,
                 items,
+                incomplete,
                 items_skipped,
             })));
         }
@@ -451,6 +463,7 @@ fn parse_report(form: Form, body: Vec<u8>) -> Result<Parsed, ApiError> {
         can_update,
         update_error,
         items,
+        incomplete,
         items_skipped,
     })))
 }
@@ -565,11 +578,15 @@ async fn report_inner(state: &AppState, request: Request) -> ApiResult {
         can_update: full.can_update,
         update_error: full.update_error,
     };
+    let entries = agents::Entries {
+        items: &full.items,
+        incomplete: &full.incomplete,
+    };
     let listing_text = match full.system {
         System::Listing(text) => text,
         System::Windows(system) => {
             let Some(sync) =
-                agents::store_windows(&state.pool, &device, &system, &full.items, &info, now)
+                agents::store_windows(&state.pool, &device, &system, &entries, &info, now)
                     .await
                     .map_err(internal)?
             else {
@@ -614,7 +631,7 @@ async fn report_inner(state: &AppState, request: Request) -> ApiResult {
         );
     }
     let started = std::time::Instant::now();
-    let Some(sync) = agents::store_report(&state.pool, &device, &listing, &full.items, &info, now)
+    let Some(sync) = agents::store_report(&state.pool, &device, &listing, &entries, &info, now)
         .await
         .map_err(internal)?
     else {

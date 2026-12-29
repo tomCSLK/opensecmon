@@ -153,7 +153,8 @@ Response `201 Created`:
 ### `POST /api/v1/agent/report`
 
 Header `Authorization: Bearer <token>`. A report always contains **the complete inventory**, never differences, so
-the two sides cannot drift apart. opensecmon computes the SHA-256 of the body (after decompression); if it equals the
+the two sides cannot drift apart. An agent that cannot read a list completely must not send it as if it were (packages
+that are missing count as removed): it sends no report, or names what is missing in `incomplete`. opensecmon computes the SHA-256 of the body (after decompression); if it equals the
 last stored report, it only notes the time (`unchanged`) and does not compare again.
 
 Two forms:
@@ -180,6 +181,10 @@ the packages are taken), lines of an unknown section are ignored:
 |---|---|
 | `--- snap` | The output of `LC_ALL=C snap list --unicode=never --color=never`: a header line, then per snap name, version, revision, tracking, publisher (`*` or `**` at the end marks a verified one, `-` none) and notes, separated by spaces. |
 | `--- flatpak` | The output of `flatpak list --app --columns=application,name,version,installation`: application ID, name, version, installation (`system`, `user` or the name of another one), separated by tabs. Runtimes are not listed. |
+
+Since opensecmon 0.3.9 a line `--- snap failed` or `--- flatpak failed` says that the list could not be read: the
+entries known from the last report stay. (An empty section means that nothing is installed.) Older opensecmon ignore
+the line and take the entries as removed.
 
 Lines with an invalid snap name or Flatpak ID are skipped and counted in the warning `lines_skipped`. The scripts
 print a section only if `snap` or `flatpak` is installed; under the agent's systemd service (`ProtectHome`) Flatpaks
@@ -245,6 +250,7 @@ Windows:
 | `items[].name`, `version`, `publisher` | As the system shows them (at most 200, 100 and 200 characters). |
 | `items[].winget_id` | Windows, where known: the winget package identifier (a better key than the display name). |
 | `items[].scope` | `machine` or `user` (installed for one user only). The user is never named. |
+| `incomplete` | Optional, since opensecmon 0.3.9: the types of `items` that could not be listed this time (`["appx"]`); the entries of these types known from the last report stay instead of counting as removed. Unknown types are ignored, and so is the field by older opensecmon. |
 
 Nothing else is sent: no user names, no paths, no serial numbers, no network details.
 

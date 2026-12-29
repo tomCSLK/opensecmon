@@ -615,7 +615,6 @@ pub async fn page(
     render_page(&state, &user, &headers, d, None, None, flash).await
 }
 
-/// Gives a computer another name (its assets follow).
 /// Sets how the computer gets Ubuntu Pro.
 pub async fn set_pro(
     State(state): State<AppState>,
@@ -639,6 +638,7 @@ pub async fn set_pro(
     Ok(Redirect::to(&format!("/assets/computers/{id}?msg=computer_saved")).into_response())
 }
 
+/// Gives a computer another name (its assets follow).
 pub async fn rename(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -845,11 +845,13 @@ mod unit_tests {
         );
         // Both scripts write the same lines before "---" and the same sections after the packages.
         for line in [
-            "echo \"--- snap\"",
-            "LC_ALL=C snap list --unicode=never --color=never 2>/dev/null || true",
-            "echo \"--- flatpak\"",
+            "if list=$(LC_ALL=C snap list --unicode=never --color=never 2>/dev/null); then",
+            "printf '%s\\n' \"--- snap\" \"$list\"",
+            "echo \"--- snap failed\"",
+            "printf '%s\\n' \"--- flatpak\" \"$list\"",
+            "echo \"--- flatpak failed\"",
             "cache=$(mktemp -d 2>/dev/null) || cache=\"\"",
-            "XDG_CACHE_HOME=${cache:-/tmp} LC_ALL=C flatpak list --app --columns=application,name,version,installation 2>/dev/null || true",
+            "if list=$(XDG_CACHE_HOME=${cache:-/tmp} LC_ALL=C flatpak list --app --columns=application,name,version,installation 2>/dev/null); then",
             "if [ -n \"$cache\" ]; then rm -rf \"$cache\"; fi",
             "echo \"OPENSECMON_KERNEL=$(uname -r)\"",
             "if [ -e /var/run/reboot-required ]; then echo \"OPENSECMON_REBOOT=1\"; fi",
@@ -874,7 +876,8 @@ mod unit_tests {
             "build             =",
             "ubr               =",
             "installation_type =",
-            "items    = $items",
+            "items      = $items",
+            "incomplete = @($script:Incomplete)",
             "type      = 'win'",
             "type      = 'appx'",
             "scope     =",

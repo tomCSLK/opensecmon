@@ -27,7 +27,7 @@ async fn computer_with(h: &Harness, name: &str, entries: &[(&str, &str, &str, &s
         .collect();
     let mut tx = h.state.pool.begin().await.unwrap();
     let origin = format!("agent:{id}");
-    crate::storage::items::replace(&mut tx, &origin, &list)
+    crate::storage::items::replace(&mut tx, &origin, &list, &[])
         .await
         .unwrap();
     crate::storage::items::sync_origin(&mut tx, &origin, name, 1)

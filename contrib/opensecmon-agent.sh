@@ -21,7 +21,7 @@
 set -eu
 umask 077
 
-VERSION=4
+VERSION=5
 DIR=${OPENSECMON_AGENT_DIR:-/etc/opensecmon-agent}
 BIN=/usr/local/sbin/opensecmon-agent
 UNIT=/etc/systemd/system/opensecmon-agent
@@ -63,7 +63,7 @@ header() {
 }
 
 inventory() {
-    cat /etc/os-release
+    cat /etc/os-release || exit
     echo "OPENSECMON_KERNEL=$(uname -r)"
     if [ -e /var/run/reboot-required ]; then echo "OPENSECMON_REBOOT=1"; fi
     for f in /etc/apt/sources.list.d/ubuntu-esm-infra.* /etc/apt/sources.list.d/ubuntu-esm-apps.*; do
@@ -75,14 +75,20 @@ inventory() {
     echo "---"
     dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n' || exit
     if command -v snap >/dev/null 2>&1; then
-        echo "--- snap"
-        LC_ALL=C snap list --unicode=never --color=never 2>/dev/null || true
+        if list=$(LC_ALL=C snap list --unicode=never --color=never 2>/dev/null); then
+            printf '%s\n' "--- snap" "$list"
+        else
+            echo "--- snap failed"
+        fi
     fi
     if command -v flatpak >/dev/null 2>&1; then
-        echo "--- flatpak"
         # flatpak needs a cache it can write to, which a user without a home of its own lacks.
         cache=$(mktemp -d 2>/dev/null) || cache=""
-        XDG_CACHE_HOME=${cache:-/tmp} LC_ALL=C flatpak list --app --columns=application,name,version,installation 2>/dev/null || true
+        if list=$(XDG_CACHE_HOME=${cache:-/tmp} LC_ALL=C flatpak list --app --columns=application,name,version,installation 2>/dev/null); then
+            printf '%s\n' "--- flatpak" "$list"
+        else
+            echo "--- flatpak failed"
+        fi
         if [ -n "$cache" ]; then rm -rf "$cache"; fi
     fi
 }
@@ -91,8 +97,14 @@ report() {
     command -v dpkg-query >/dev/null || die "dpkg-query is missing: only Debian and Ubuntu are supported"
     u=$(url)
     h=$(header)
-    if reply=$(inventory | gzip -c | call -H "@$h" -H 'Content-Type: text/plain; charset=utf-8' \
-        -H 'Content-Encoding: gzip' --data-binary @- "$u/api/v1/agent/report"); then
+    # The list goes to a file first: in a pipe, a dpkg-query that fails half way would still send what it had, and
+    # the packages missing from it would count as removed.
+    tmp=$(mktemp -d) || die "cannot create a temporary folder"
+    trap 'rm -rf "$tmp"' EXIT
+    (inventory) >"$tmp/list" || die "the packages could not be listed, nothing was sent"
+    gzip -c "$tmp/list" >"$tmp/list.gz" || die "the list could not be compressed, nothing was sent"
+    if reply=$(call -H "@$h" -H 'Content-Type: text/plain; charset=utf-8' \
+        -H 'Content-Encoding: gzip' --data-binary "@$tmp/list.gz" "$u/api/v1/agent/report"); then
         echo "$reply"
     else
         die "the report failed: $reply"

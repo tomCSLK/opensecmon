@@ -11,13 +11,24 @@ use crate::inventory::items::{self, Item, ItemType, Resolution, Rule, Source};
 use crate::storage::assets::{Checked, Input};
 use crate::storage::inventory::PackageSync;
 
-/// Replaces the entries of a computer or host (with every full report or reading).
+/// Replaces the entries of a computer or host (with every full report or reading). Entries of the types in `keep`
+/// stay: it could not list them this time.
 pub async fn replace(
     tx: &mut sqlx::SqliteConnection,
     origin_ref: &str,
     list: &[Item],
+    keep: &[ItemType],
 ) -> Result<()> {
-    delete_all(&mut *tx, origin_ref).await?;
+    let marks = vec!["?"; keep.len().max(1)].join(",");
+    let sql = format!("DELETE FROM agent_items WHERE origin_ref = ? AND type NOT IN ({marks})");
+    let mut q = sqlx::query(&sql).bind(origin_ref);
+    if keep.is_empty() {
+        q = q.bind("");
+    }
+    for t in keep {
+        q = q.bind(t.as_str());
+    }
+    q.execute(&mut *tx).await?;
     for i in list {
         sqlx::query(
             "INSERT OR IGNORE INTO agent_items

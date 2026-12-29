@@ -33,7 +33,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$Version = '1'
+$Version = '2'
 $Self = $PSCommandPath
 $Dir = if ($env:OPENSECMON_AGENT_DIR) { $env:OPENSECMON_AGENT_DIR } else { Join-Path $env:ProgramData 'opensecmon-agent' }
 $Bin = Join-Path $Dir 'opensecmon-agent.ps1'
@@ -181,11 +181,13 @@ function Get-Programs {
 }
 
 # Store apps of all users (installed per user), without frameworks and resource packages, once per package family.
+# If Windows cannot list them, the report says so ("incomplete") and opensecmon keeps the ones it knows.
 function Get-StoreApps {
     $seen = @{}
     try {
         $packages = Get-AppxPackage -AllUsers -ErrorAction Stop
     } catch {
+        $script:Incomplete += 'appx'
         return
     }
     foreach ($a in $packages) {
@@ -206,14 +208,16 @@ function Get-StoreApps {
 }
 
 function Get-Report {
+    $script:Incomplete = @()
     $items = @(Get-Programs) + @(Get-StoreApps)
     if ($items.Count -gt $MaxItems) { $items = $items[0..($MaxItems - 1)] }
     [ordered]@{
-        schema   = 1
-        agent    = [ordered]@{ name = 'opensecmon-agent.ps1'; version = $Version }
-        hostname = Get-Text $env:COMPUTERNAME 253
-        os       = Get-OsInfo
-        items    = $items
+        schema     = 1
+        agent      = [ordered]@{ name = 'opensecmon-agent.ps1'; version = $Version }
+        hostname   = Get-Text $env:COMPUTERNAME 253
+        os         = Get-OsInfo
+        items      = $items
+        incomplete = @($script:Incomplete)
     }
 }
 

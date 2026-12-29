@@ -66,7 +66,16 @@ fn is_release(s: &str) -> bool {
     }
 }
 
-/// The asset of a Windows system; `None` for Windows before 10 or a server build this version does not know.
+/// "Windows Server 2028" from "Windows Server 2028 Datacenter": the name of a server newer than [`SERVER`].
+fn server_name(product_name: &str) -> Option<String> {
+    let mut words = product_name.split_whitespace();
+    words.by_ref().find(|w| w.eq_ignore_ascii_case("server"))?;
+    let year = words.next()?;
+    (year.len() == 4 && year.starts_with("20") && year.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("Windows Server {year}"))
+}
+
+/// The asset of a Windows system; `None` for Windows before 10 or a server whose build and name say nothing.
 pub fn system(
     product_name: &str,
     display_version: &str,
@@ -79,13 +88,18 @@ pub fn system(
     let server = product_name.to_ascii_lowercase().contains("server")
         || installation_type.to_ascii_lowercase().starts_with("server");
     if server {
-        let name = SERVER.iter().find(|(b, _)| *b == build)?.1;
+        let newest = SERVER.iter().map(|(b, _)| *b).max().unwrap_or_default();
+        let name = match SERVER.iter().find(|(b, _)| *b == build) {
+            Some((_, name)) => (*name).to_owned(),
+            None if build > newest => server_name(product_name)?,
+            None => return None,
+        };
         let core = installation_type.eq_ignore_ascii_case("server core");
         // The 23H2 edition only exists as Server Core, the CNA names it so.
         let product = if core || build == 25398 {
             format!("{name} (Server Core installation)")
         } else {
-            name.to_owned()
+            name
         };
         return Some(WindowsSystem {
             os_name: product_name.trim().to_owned(),
@@ -172,6 +186,11 @@ mod tests {
             s.product,
             "Windows Server 2022, 23H2 Edition (Server Core installation)"
         );
+        // A server newer than this version of the program: by its name.
+        let s = system("Windows Server 2028 Standard", "", 30000, 1, "Server Core").unwrap();
+        assert_eq!(s.product, "Windows Server 2028 (Server Core installation)");
+        assert_eq!(s.version, "10.0.30000.1");
+        assert_eq!(system("Windows Server Datacenter", "", 30000, 1, ""), None);
         assert_eq!(
             system("Windows Server 2012 R2", "", 9600, 0, "Server"),
             None

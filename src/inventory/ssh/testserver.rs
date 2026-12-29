@@ -16,6 +16,8 @@ pub enum Reply {
     Output(&'static str),
     /// A message on stderr, exit status 127.
     Fail(&'static str),
+    /// The output, then the end of the channel without an exit status.
+    Cut(&'static str),
 }
 
 /// A running server.
@@ -30,6 +32,7 @@ struct Fake {
     client: PublicKey,
     reply: Arc<String>,
     fail: bool,
+    cut: bool,
 }
 
 impl russh::server::Server for Fake {
@@ -78,7 +81,9 @@ impl russh::server::Handler for Fake {
             for chunk in self.reply.as_bytes().chunks(16 * 1024) {
                 session.data(channel, chunk.to_vec())?;
             }
-            session.exit_status_request(channel, 0)?;
+            if !self.cut {
+                session.exit_status_request(channel, 0)?;
+            }
         }
         session.eof(channel)?;
         session.close(channel)?;
@@ -88,6 +93,10 @@ impl russh::server::Handler for Fake {
 
 /// Starts a server on 127.0.0.1 (`port` 0: any free port) that accepts `client_key` (OpenSSH format).
 pub async fn start_on(port: u16, client_key: &str, reply: String, fail: bool) -> Running {
+    run(port, client_key, reply, fail, false).await
+}
+
+async fn run(port: u16, client_key: &str, reply: String, fail: bool, cut: bool) -> Running {
     let host = super::generate_key();
     let host_key = super::public_line(&host);
     let config = Arc::new(russh::server::Config {
@@ -101,6 +110,7 @@ pub async fn start_on(port: u16, client_key: &str, reply: String, fail: bool) ->
         client: PublicKey::from_openssh(client_key).expect("client key"),
         reply: Arc::new(reply),
         fail,
+        cut,
     };
     let socket = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
@@ -117,5 +127,6 @@ pub async fn start(client_key: &str, reply: Reply) -> Running {
     match reply {
         Reply::Output(text) => start_on(0, client_key, text.to_owned(), false).await,
         Reply::Fail(text) => start_on(0, client_key, text.to_owned(), true).await,
+        Reply::Cut(text) => run(0, client_key, text.to_owned(), false, true).await,
     }
 }

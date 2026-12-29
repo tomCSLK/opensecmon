@@ -678,6 +678,23 @@ async fn a_windows_computer_reports_its_system_and_it_is_matched() {
         d.last_error
     );
     assert_eq!(assets().await.len(), 3, "a refused report keeps the assets");
+
+    // Windows could not list its store apps: they stay, programs missing from the report go.
+    let mut partial: serde_json::Value = serde_json::from_str(&report(5100)).unwrap();
+    partial["items"].as_array_mut().unwrap().drain(1..);
+    partial["incomplete"] = serde_json::json!(["appx", "os", "something new"]);
+    let reply = send(
+        &later(&h),
+        report_request(Some(&token), "application/json", partial.to_string()),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(assets().await.len(), 2);
+    let unassigned = crate::storage::items::unassigned(&h.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(unassigned.len(), 1);
+    assert_eq!(unassigned[0].name, "Windows Terminal");
 }
 
 async fn open_matches(h: &Harness) -> Vec<(String, String)> {

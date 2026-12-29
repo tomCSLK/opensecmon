@@ -6,6 +6,8 @@
 //! of `snap list` (a header, then name, version, revision, tracking, publisher, notes separated by spaces) and
 //! `--- flatpak` with `flatpak list --app --columns=application,name,version,installation` (tab separated).
 //! Older opensecmon count their lines as skipped package lines; lines of unknown sections are ignored.
+//! Since opensecmon 0.3.9 a section that could not be read is only named (`--- snap failed`): its entries stay as
+//! they were, instead of all of them counting as removed.
 //!
 //! The output comes from another machine and is only parsed: lines that do not fit are skipped, sizes are
 //! limited, nothing is interpreted beyond the fields named here.
@@ -29,14 +31,20 @@ done
 echo \"---\"
 dpkg-query -W -f='${db:Status-Abbrev}\\t${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\n' || exit
 if command -v snap >/dev/null 2>&1; then
-    echo \"--- snap\"
-    LC_ALL=C snap list --unicode=never --color=never 2>/dev/null || true
+    if list=$(LC_ALL=C snap list --unicode=never --color=never 2>/dev/null); then
+        printf '%s\\n' \"--- snap\" \"$list\"
+    else
+        echo \"--- snap failed\"
+    fi
 fi
 if command -v flatpak >/dev/null 2>&1; then
-    echo \"--- flatpak\"
     # flatpak needs a cache it can write to, which a user without a home of its own lacks.
     cache=$(mktemp -d 2>/dev/null) || cache=\"\"
-    XDG_CACHE_HOME=${cache:-/tmp} LC_ALL=C flatpak list --app --columns=application,name,version,installation 2>/dev/null || true
+    if list=$(XDG_CACHE_HOME=${cache:-/tmp} LC_ALL=C flatpak list --app --columns=application,name,version,installation 2>/dev/null); then
+        printf '%s\\n' \"--- flatpak\" \"$list\"
+    else
+        echo \"--- flatpak failed\"
+    fi
     if [ -n \"$cache\" ]; then rm -rf \"$cache\"; fi
 fi
 ";
@@ -73,6 +81,8 @@ pub struct Listing {
     pub sources: BTreeMap<String, String>,
     /// Snaps and Flatpak apps (the sections after the packages), at most [`MAX_PACKAGES`].
     pub items: Vec<Item>,
+    /// The kinds of entries the host could not list this time: what is known of them stays.
+    pub incomplete: Vec<ItemType>,
     /// Package, snap and Flatpak lines that were not taken: malformed, invalid names or versions, or beyond the
     /// limit (lines of packages that are not installed do not count).
     pub skipped: usize,
@@ -124,7 +134,7 @@ fn unquote(value: &str) -> String {
 }
 
 /// Ubuntu releases by code name, for systems based on Ubuntu (Mint, Pop!_OS, Zorin …).
-const UBUNTU: [(&str, &str); 10] = [
+const UBUNTU: [(&str, &str); 13] = [
     ("bionic", "18.04"),
     ("focal", "20.04"),
     ("jammy", "22.04"),
@@ -135,6 +145,9 @@ const UBUNTU: [(&str, &str); 10] = [
     ("oracular", "24.10"),
     ("plucky", "25.04"),
     ("questing", "25.10"),
+    ("resolute", "26.04"),
+    ("stonking", "26.10"),
+    ("tenacious", "27.04"),
 ];
 
 /// Debian releases by code name, for testing and systems based on Debian without `VERSION_ID`.
@@ -218,9 +231,28 @@ fn is_kernel_source(name: &str) -> bool {
     name == "linux" || name.starts_with("linux-signed") || name.starts_with("linux-hwe-")
 }
 
-/// Whether a dpkg status (`ii `, `hi `, `iU `) means the package is installed.
+/// Whether a dpkg status (`ii `, `hi `, `iU `) means the package is installed. Packages in the middle of an upgrade
+/// or whose configuration failed (`U` unpacked, `F` half-configured, `H` half-installed) count: they are on the disk,
+/// and leaving them out would delete them with the decisions about their matches.
 fn installed(status: &str) -> bool {
-    matches!(status.as_bytes().get(1), Some(b'i' | b't' | b'W'))
+    matches!(
+        status.as_bytes().get(1),
+        Some(b'i' | b't' | b'W' | b'U' | b'F' | b'H')
+    )
+}
+
+/// The source package under which the distribution's data has a kernel. Debian signs its kernel images in source
+/// packages of their own (`linux-signed-amd64`, `linux-signed-6.1-arm64` for a backported kernel), which neither
+/// OSV nor the Security Tracker know; there it is `linux` or `linux-6.1`.
+fn kernel_source(distro: Distro, source: &str) -> Option<String> {
+    if distro != Distro::Debian {
+        return None;
+    }
+    let rest = source.strip_prefix("linux-signed-")?;
+    Some(match rest.rsplit_once('-') {
+        Some((branch, _arch)) => format!("linux-{branch}"),
+        None => "linux".to_owned(),
+    })
 }
 
 /// What the lines after the package list are.
@@ -232,6 +264,8 @@ enum Section {
         header: bool,
     },
     Flatpak,
+    /// The host could not list these.
+    Failed(ItemType),
     /// A section of a later script: its lines are not read.
     Unknown,
 }
@@ -243,6 +277,8 @@ impl Section {
         Some(match name {
             "snap" => Self::Snap { header: true },
             "flatpak" => Self::Flatpak,
+            "snap failed" => Self::Failed(ItemType::Snap),
+            "flatpak failed" => Self::Failed(ItemType::Flatpak),
             _ => Self::Unknown,
         })
     }
@@ -347,12 +383,16 @@ pub fn parse(output: &str) -> Result<Listing, ListingError> {
     let mut section = Section::Packages;
     let mut package_lines = 0;
     let mut items: Vec<Item> = Vec::new();
+    let mut incomplete = Vec::new();
     for line in lines {
         if line.trim().is_empty() {
             continue;
         }
         if let Some(s) = Section::start(line) {
             section = s;
+            if let Section::Failed(t) = s {
+                incomplete.push(t);
+            }
             continue;
         }
         let item = match section {
@@ -363,7 +403,7 @@ pub fn parse(output: &str) -> Result<Listing, ListingError> {
             }
             Section::Snap { header: false } => Some(snap_item(line)),
             Section::Flatpak => Some(flatpak_item(line)),
-            Section::Unknown => continue,
+            Section::Failed(_) | Section::Unknown => continue,
         };
         if let Some(item) = item {
             match item {
@@ -394,10 +434,14 @@ pub fn parse(output: &str) -> Result<Listing, ListingError> {
             "" => *package,
             s => s,
         };
+        // The image has the version of the kernel's source ("6.12.48-1"), its signing source another one
+        // ("6.12.48+1").
+        let kernel = kernel_source(distro, source);
         let version = match source_version.trim() {
-            "" => version.trim(),
-            v => v,
+            v if !v.is_empty() && kernel.is_none() => v,
+            _ => version.trim(),
         };
+        let source = kernel.as_deref().unwrap_or(source);
         if !is_package_name(source) || version.len() > 100 || !is_version(Scheme::Deb, version) {
             skipped += 1;
             continue;
@@ -442,6 +486,7 @@ pub fn parse(output: &str) -> Result<Listing, ListingError> {
         binaries,
         sources,
         items,
+        incomplete,
         skipped,
     })
 }
@@ -449,6 +494,81 @@ pub fn parse(output: &str) -> Result<Listing, ListingError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn packages_in_the_middle_of_an_upgrade_still_count() {
+        for status in ["ii ", "iU ", "iF ", "iHR", "iW ", "it ", "hi "] {
+            assert!(installed(status), "{status}");
+        }
+        for status in ["rc ", "un ", "pn ", ""] {
+            assert!(!installed(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn debian_kernels_get_the_source_the_distribution_data_knows() {
+        let out = |id: &str, version: &str| {
+            format!(
+                "ID={id}\nVERSION_ID={version}\n---\n\
+                 ii \tlinux-image-6.12.48+deb13-amd64\t6.12.48-1\tlinux-signed-amd64\t6.12.48+1\n\
+                 ii \tlinux-image-6.1.0-39-arm64\t6.1.148-1~deb11u1\tlinux-signed-6.1-arm64\t6.1.148+1~deb11u1\n"
+            )
+        };
+        let l = parse(&out("debian", "13")).unwrap();
+        assert_eq!(l.sources.get("linux").unwrap(), "6.12.48-1");
+        assert_eq!(l.sources.get("linux-6.1").unwrap(), "6.1.148-1~deb11u1");
+        assert_eq!(l.sources.len(), 2);
+        // Ubuntu's data is asked for the sources as they are.
+        let l = parse(&out("ubuntu", "24.04")).unwrap();
+        assert!(l.sources.contains_key("linux-signed-amd64"));
+    }
+
+    #[test]
+    fn a_section_that_could_not_be_read_is_not_an_empty_one() {
+        let base = "ID=debian\nVERSION_ID=13\n---\nii \tbash\t5.2-1\tbash\t5.2-1\n";
+        let l = parse(&format!("{base}--- snap failed\n--- flatpak\n")).unwrap();
+        assert_eq!((l.incomplete, l.skipped), (vec![ItemType::Snap], 0));
+        let l = parse(&format!("{base}--- flatpak failed\n")).unwrap();
+        assert_eq!(l.incomplete, [ItemType::Flatpak]);
+        assert!(parse(base).unwrap().incomplete.is_empty());
+    }
+
+    /// Runs the script of the hosts with stand-ins for its commands.
+    #[test]
+    fn the_script_names_a_failed_section_and_fails_with_dpkg() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = || {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", SCRIPT])
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap()
+        };
+        tool(
+            "dpkg-query",
+            "printf 'ii \\tbash\\t5.2-1\\tbash\\t5.2-1\\n'",
+        );
+        tool("snap", "echo Name; exit 1");
+        tool("flatpak", "printf 'org.a.B\\tB\\t1.0\\tsystem\\n'");
+        let out = run();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.ends_with("--- snap failed\n--- flatpak\norg.a.B\tB\t1.0\tsystem\n"),
+            "{text}"
+        );
+        tool(
+            "dpkg-query",
+            "printf 'ii \\tbash\\t5.2-1\\tbash\\t5.2-1\\n'; exit 2",
+        );
+        assert_eq!(run().status.code(), Some(2));
+    }
 
     pub(crate) const UBUNTU_OUT: &str = "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"
 NAME=\"Ubuntu\"
@@ -519,6 +639,10 @@ ii \tEvil Name\t1.0\tx\t1.0
         assert_eq!(
             release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nUBUNTU_CODENAME=jammy"),
             Ok(("ubuntu", "22.04".to_owned()))
+        );
+        assert_eq!(
+            release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nUBUNTU_CODENAME=resolute"),
+            Ok(("ubuntu", "26.04".to_owned()))
         );
         assert_eq!(
             release("ID=fedora\nVERSION_ID=43"),
