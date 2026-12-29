@@ -284,12 +284,20 @@ impl Section {
     }
 }
 
-/// A snap name as the store allows it (lower case letters, digits, hyphens).
-fn is_snap_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+/// The name of a snap in the store (lower case letters, digits, hyphens). A snap installed several times is listed
+/// as `<name>_<instance>`; it is the same software, so the instance is left out.
+fn snap_name(listed: &str) -> Option<&str> {
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    let (name, instance) = listed.split_once('_').unwrap_or((listed, "x"));
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && plain(&name.replace('-', ""))
+        && (1..=10).contains(&instance.len())
+        && plain(instance);
+    valid.then_some(name)
 }
 
 /// A Flatpak application ID (reverse DNS: `org.mozilla.firefox`).
@@ -307,9 +315,7 @@ fn snap_item(line: &str) -> Option<Item> {
     let [name, version, _rev, _tracking, publisher, ..] = fields.as_slice() else {
         return None;
     };
-    if !is_snap_name(name) {
-        return None;
-    }
+    let name = snap_name(name)?;
     let publisher = match publisher.trim_end_matches('*') {
         "-" => "",
         p => p,
@@ -707,6 +713,7 @@ ii \tEvil Name\t1.0\tx\t1.0
              lxd       5.21.3-c5ae129   33110  5.21/stable      canonical** -\n\
              hello     2.10             42     latest/stable    -           -\n\
              Bad_Name  1.0              1      latest/stable    someone*    -\n\
+             firefox_work 145.0-1       7300   latest/stable    mozilla**   -\n\
              short\n\
              --- flatpak\n\
              org.gimp.GIMP\tGNU Image Manipulation Program\t3.0.4\tsystem\n\
@@ -738,11 +745,13 @@ ii \tEvil Name\t1.0\tx\t1.0
                 (ItemType::Snap, "firefox", "144.0.2-1", "mozilla", false),
                 (ItemType::Snap, "lxd", "5.21.3-c5ae129", "canonical", false),
                 (ItemType::Snap, "hello", "2.10", "", false),
+                // a second instance is the same snap
+                (ItemType::Snap, "firefox", "145.0-1", "mozilla", false),
                 (ItemType::Flatpak, "org.gimp.gimp", "3.0.4", "", false),
                 (ItemType::Flatpak, "com.example.tool", "", "", true),
             ]
         );
-        assert_eq!(l.items[4].name, "GNU Image Manipulation Program");
+        assert_eq!(l.items[5].name, "GNU Image Manipulation Program");
         assert_eq!(l.items[0].name, "core22", "snap list has no titles");
         assert_eq!(
             l.skipped,
