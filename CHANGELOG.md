@@ -58,8 +58,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The plain text of the mails gives the local time with its zone, the detail of a single vulnerability, and in the
   daily report the change since yesterday and the most affected hosts.
 
+- Matches marked as done open again (state "new", with a mail) when the vulnerability had disappeared from the asset
+  and comes back, e.g. after a downgrade, also when they were closed by hand.
+- "Send now" for the daily report no longer shortens the span of the next daily one.
+- The kernel image of Debian (`linux-signed-amd64`) is matched as `linux`.
+- Ubuntu 26.10 and 27.04 and derivatives based on Ubuntu 26.04 are recognised by their code names.
+- Windows Server builds newer than this version become an asset by the name the server reports.
+- Scripts and agent API: a list that could not be read is reported as failed (`--- snap failed`, `incomplete`), and
+  the entries known so far stay. `opensecmon-agent.sh` is version 5, `opensecmon-agent.ps1` version 2.
+
 ### Security
 
+- Behind a proxy the client address is taken from the last line of `client_ip_header`; a client that sent the header
+  itself could choose the address for throttling, audit log and `agent_networks` if the proxy added a second line.
+- Sign-in throttling tells IPv4 clients of an IPv6 listener apart (`::ffff:a.b.c.d` counted as one network), and
+  failed changes of the own password count for the address as well.
+- Built-in HTTPS serves at most 512 connections at a time and drops requests whose body stalls for 30 seconds.
 - `serde_json` 1.0.157 for RUSTSEC-2026-0650 (a crafted JSON document from a source could exhaust the stack and end
   the server), -0649 and -0659; `lettre` 0.11.27 (RUSTSEC-2026-0665 to -0669), `url` 2.5.9 (-0592), `p521` 0.14.1
   (-0662) and `curve25519-dalek` 5.1.1 (-0620), fixed as a precaution.
@@ -70,6 +84,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- An asset kept only its 2,000 newest matches: an old kernel lost thousands of them without a word. The limit
+  is 25,000 now, exploited and high-priority vulnerabilities come first, and reaching it is logged.
+- The NVD feed of a new year does not exist in the first days of January; that no longer fails the whole source.
+  A run that stays interrupted for long starts over instead of leaving a gap.
+- An SSH import whose connection broke off took the packages read so far for the whole list and deleted the rest.
+- Versions compare number by number: "8.20" equals "8.20.0", "107" equals "107.0", and "6.0.0-rc1", "beta2", "-M3" or
+  "-SNAPSHOT" come before their release.
+- Advisories with several branches (">=13.0.0", "<13.0.11", ">=13.1.0", "<13.1.8") mark only versions below the fix of
+  their own branch as affected.
+- CVEs withdrawn by their CNA open no matches any more; an advisory that names only such CVEs does not either.
+- `changes` inside a version range of a CVE record count (Palo Alto lists hotfixes there); this applies to records
+  loaded from now on.
+- Bulk actions in the inbox apply only to the assets the filter shows; "Ignore" without a ticked asset changes nothing.
+- An exploited CVE that Debian rates "unimportant" is no longer "critical" in the instant mail, the report, the inbox
+  and the situation page.
+- An empty or cut-off file of the Debian Security Tracker no longer deletes the known entries, and an empty device list
+  of opennetmon no longer forgets the skipped devices.
+- `opensecmon backup` with a wrong `database_path` reports an error instead of saving a new empty database; a password
+  longer than 1024 bytes on standard input is refused instead of cut.
+- The audit log filtered by user searches all entries, not only the newest 2,000.
+- A failed `tls generate` leaves no key file behind that blocks the next attempt.
 - A source could stop with "database is locked" when something else wrote at the same moment, e.g. the first import
   of the CVE list when a computer reported (found in a container test). Every write transaction now takes the
   write lock at its start and waits for it (`storage::write_tx`), as two of them already did.

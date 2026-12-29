@@ -29,6 +29,7 @@ der eigenen Installation (Rechner, Versionen, Pakete auf dem Server) stehen nich
 | 2026-11-09 | **Deutsche Texte zu CVEs** (Vorhaben unten, Weg 1 und 2): Kurzfassung des BSI über dem englischen Text des CVE-Detail bei deutscher Oberfläche, Knopf „Übersetzen“ mit der Translator API des Browsers (übersetzt auf dem Rechner, nichts geht an fremde Dienste), `lang`-Angaben. 443 Tests. Dazu `cargo deny` mit begründeter Ausnahme für RUSTSEC-2026-0459 (mitgeliefertes SQLite, betrifft nur fremde Datenbankdateien; noch kein sqlx mit der Korrektur). |
 | 2026-11-09 | **Windows, Apple und Android im CVE-Detail** (Vorhaben unten): Abschnitt „Distributionen“ heißt „Betriebssysteme“ und zeigt neben Debian und Ubuntu Windows je Version (Build, Server Core, Architektur), Apple je System und Android je Version mit Patch-Ebene, aus den CNA-Angaben im CVE-Datensatz, mit Links zu den Herstellern; eigene Rechner stehen an ihrer Version mit dem Urteil des Abgleichs. Keine neue Quelle, keine Migration. 452 Tests. |
 | 2026-12-29 | **Issues #2 bis #4 behoben** (Fehlalarme bei RouterOS und OpenSSH, Einzelheiten unter „Abweichungen vom Entwurf“): Bereiche schlagen gröbere Aussagen, KEV-Untergrenze nicht bei Debians „unimportant“. Abhängigkeiten wegen 11 RustSec-Meldungen aktualisiert (der wöchentliche `cargo deny` scheiterte seit 2026-11-23). Keine Migration, kein Release. 482 Tests. |
+| 2026-12-29 | **Gesamtprüfung des Programms und Korrekturen** (auf Auftrag des Nutzers, „go“ für alle Punkte; Einzelheiten unter „Abweichungen vom Entwurf“, vollständige Liste im CHANGELOG): Grenze je Asset 25 000 statt 2000, NVD beim Jahreswechsel, abgerissene SSH-Verbindung, unvollständige Listen von Snap/Flatpak, Vergleich von Versionen Zahl für Zahl, Zweige in Advisories, zurückgezogene CVEs, wieder auftauchende Treffer, Sammelaktionen nur auf das Gefilterte, Adresse hinter einem Proxy, Grenzen des eingebauten HTTPS. Keine Migration. Version 0.3.9 als Test-Paket, kein Release. 496 Tests. |
 
 ## Context
 
@@ -1183,9 +1184,28 @@ Stand Phase 5 (2026-11-06):
 - **Voller Abgleich statt inkrementell:** jeder Lauf berechnet alle Treffer eines Assets neu und schreibt nur den
   Unterschied (`storage::matches::sync`). Er läuft nach dem Speichern eines Assets und nach jedem Abruf einer Quelle,
   die etwas geändert hat (alle Assets, ein Lauf zur Zeit). Fallen Treffer weg, werden sie als „von selbst erledigt“
-  geschlossen (`auto = 1`) und öffnen sich wieder, wenn sie zurückkommen; von Hand Erledigtes bleibt erledigt.
-- **Höchstens 2000 Treffer je Asset** (die neuesten zuerst): ein Kernel weit hinter seinem Release hätte sonst
-  Tausende alter CVEs. Höchstens 500 Treffer je Stichwort und Tabelle.
+  geschlossen (`auto = 1`) und öffnen sich wieder, wenn sie zurückkommen; von Hand Erledigtes bleibt erledigt,
+  solange der Treffer besteht. Seit 2026-12-29 öffnet es sich ebenfalls, wenn der Treffer weg war und zurückkommt (alte
+  Version wieder eingespielt); beide gelten dann als neu, auch für Mail und Tagesbericht.
+- **Höchstens 25 000 Treffer je Asset** (seit 2026-12-29, vorher 2000, die neuesten zuerst): der Ubuntu-Kernel
+  6.8.0-40.40 hat 9.600, die alte Grenze ließ also drei Viertel stillschweigend weg. An der Grenze gehen KEV und hohe
+  Priorität vor, und das Log warnt. Gemessen mit 9.800 Treffern auf der Test-DB (Release-Bau, Laptop): Eingang 0,35 s,
+  Lage 0,32 s, CSV 0,31 s, 97 MB Speicher. Höchstens 500 Treffer je Stichwort und Tabelle.
+- **Versionen Zahl für Zahl** (2026-12-29): führende Zahlen nach Wert, fehlende gelten als 0 („107“ = „107.0“), danach
+  der Rest wie bisher; Vorabversionen (alpha, beta, rc, `-M3`, SNAPSHOT …) liegen vor ihrer Version, „16.*“ hinter allen des
+  Zweigs. Eine Vorabversion der ersten Version eines Bereichs („7.0.0beta2“ bei „ab 7.0.0“) zählt als betroffen.
+- **Zweige in Advisories** (2026-12-29): nennt ein Advisory mehrere Zweige („>=13.0.0“, „<13.0.11“, „>=13.1.0“,
+  „<13.1.8“), gehört jede Obergrenze zu den Untergrenzen ihres Zweigs; ist die Version im eigenen Zweig behoben, gibt es
+  keinen Treffer. Vergleich alt/neu über 233 Stände von 40 Programmen auf der Test-DB: weg fielen nur Treffer aus
+  Advisories mit behobenem Zweig, zurückgezogene CVEs und „107“ gegen „vor 107.0“; dazu kamen Treffer bei kurzen
+  Versionsangaben (FortiOS „7.4“ 35 → 114, Python „3.4“ 68 → 89).
+- **Zurückgezogene CVEs** (2026-12-29) öffnen keine Treffer mehr, auch Advisories nicht, die nur solche nennen. Ein
+  USN oder DSA ohne gültige CVE bleibt, weil das Update dazu besteht.
+- **„Kritisch“ und Sofort-Mail wegen KEV** gelten nicht, wenn Debian die Lücke „unimportant“ nennt (2026-12-29, passend
+  zu Issue #2); das Kennzeichen „KEV“ bleibt.
+- **Unvollständige Listen** (2026-12-29): scheitert auf einem Rechner `snap` oder `flatpak`, meldet das Skript den
+  Abschnitt als `failed` und die bekannten Einträge bleiben. Bricht die SSH-Verbindung vor dem Ende ab, gilt der ganze
+  Lauf als Fehler.
 - **Asset anlegen als eigene Seite** (`/assets/new`, `/assets/{id}`) statt als Dialog; die Vorschau der Treffer
   steht im Formular und aktualisiert sich beim Tippen (ohne Skript per Knopf „Vorschau“).
 - **Noch keine Reiter „Hosts (SSH)“, „opennetmon“ und „CSV“** auf der Seite „Assets“: sie kommen mit Phase 6 (seit 2026-11-06 da).
