@@ -5,7 +5,7 @@ It runs on any Linux host with amd64 or arm64 (Raspberry Pi 4/5, many NAS, ARM s
 
 | | |
 |---|---|
-| Image | `ghcr.io/tomcslk/opensecmon` (GitHub Container Registry), from the next release on |
+| Image | `ghcr.io/tomcslk/opensecmon` (GitHub Container Registry), since 0.3.10 |
 | Tags | `X.Y.Z` (one release), `X.Y` (newest patch release of that line), `latest` (newest release) |
 | Architectures | `linux/amd64`, `linux/arm64` |
 | Content | The static binary, `LICENSE` and `THIRD-PARTY-LICENSES.txt` in `/usr/share/doc/opensecmon/`, and the signed opensecagent packages of a release in `/usr/share/opensecmon/agent/` (when one is named, see [Computers](#computers-with-opensecagent)). Nothing else: no shell, no package manager, about 20 MB (25 MB with the packages) |
@@ -158,8 +158,8 @@ as with the `.deb`. The enrollment code carries the address you opened opensecmo
 
 - **Packages:** an image built from a release contains the signed opensecagent packages of the release named in
   [`dist/agent/release.txt`](../dist/agent/release.txt) (checked against their SHA-256 and the publisher key when the image is built). The
-  pages of the computers then offer them for download, and updates of enrolled computers work by button. Without packages they offer only the
-  scripts.
+  pages of the computers then offer them for download; install a newer one over the old one, the enrollment stays (updates by button need
+  a later opensecagent). Without packages they offer only the scripts.
 - **Newer packages than the image's:** put them with their `.sig` files into a folder, mount it and point `OPENSECMON_AGENT_PACKAGES_DIR` to it.
   opensecmon reads the folder at start and takes only files with the expected names and a signature; the agent checks the signature before
   it installs anything.

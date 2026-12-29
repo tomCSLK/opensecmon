@@ -22,7 +22,7 @@ package, HTTPS and certificates, the configuration, users, backups, updates and 
 ## Installing the Debian package
 
 The package is attached to each [release](https://github.com/tomCSLK/opensecmon/releases) together with
-`SHA256SUMS`; check it with `sha256sum -c SHA256SUMS` before installing (or build it yourself, see the README).
+`SHA256SUMS`; check it with `sha256sum -c SHA256SUMS --ignore-missing` before installing (or build it yourself, see the README).
 
 ```bash
 sudo apt install ./opensecmon_<version>-1_amd64.deb
@@ -234,8 +234,16 @@ whether a source failed. A failing source is retried with growing intervals; the
 ## Computers that report themselves
 
 Desktops and laptops that opensecmon cannot reach over SSH report their packages themselves over the agent API
-([`agent-api.md`](agent-api.md)). Add the computer under *Assets > Computers (agent)*; its page shows a one-time
-code (15 minutes, once), the certificate to download and the command for Debian, Ubuntu and systems based on them:
+([`agent-api.md`](agent-api.md)). Add the computer under *Assets > Computers (agent)*; its page then shows how to enroll it.
+
+**With opensecagent (recommended):** the page offers [opensecagent](https://github.com/tomCSLK/opensecagent) for Debian, Ubuntu
+and systems based on them (`.deb`) and for Windows 10 and 11 (signed installer), and an enrollment code. Install the package,
+copy the code, and confirm the dialog (*Enroll with opensecmon* in the start menu; on Windows it opens at the end of the setup). The
+computer then reports about every 15 minutes, on Windows also the programs of users who are not signed in. The enrollment removes the
+script below if it was in use. Update opensecagent by installing the newer package over the old one; the enrollment stays.
+
+**With a script:** the page also shows a one-time code (15 minutes, once), the certificate to download and the command for
+Debian, Ubuntu and systems based on them:
 
 ```bash
 sudo sh opensecmon-agent.sh enroll https://<server>:8444 <code> opensecmon.pem
@@ -248,7 +256,7 @@ The script ([`contrib/opensecmon-agent.sh`](../contrib/opensecmon-agent.sh)) kee
 the last report and why a report was refused; *Revoke* stops its token at once, *Remove* also deletes its assets.
 Requests are only taken from `agent_networks`.
 
-Windows computers (10 from 1803 on, 11, Server 2019 and later) use the PowerShell script from the same page, in a
+Windows computers (10 from 1803 on, 11, Server 2019 and later) can use the PowerShell script from the same page, in a
 PowerShell window as administrator:
 
 ```powershell

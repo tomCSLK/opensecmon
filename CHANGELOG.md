@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-29
+
+Everything since 0.3.5; 0.3.6 to 0.3.9 were test versions.
+
 ### Added
 
 - Every setting can come from an `OPENSECMON_<KEY>` variable (lists separated by commas or spaces; an empty value
@@ -27,6 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `dev/agent-release.sh` and checked against their SHA-256 and the publisher key in `keys/opensecagent.allowed_signers`.
 - A certificate created with `generate_missing` also names the hosts of `allowed_hosts`, so the scripts for
   computers, which check the name, work with it.
+
+- The packages of opensecagent 0.1.3 for Debian/Ubuntu and, new, the signed installer for Windows 10 and 11, offered on
+  the page of each computer.
 
 ### Changed
 

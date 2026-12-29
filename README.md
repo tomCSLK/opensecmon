@@ -9,11 +9,11 @@ It is a single, statically linked binary (Rust) with an SQLite database. It runs
 server, serves its web interface over HTTPS itself and is used in the browser. It is meant for a home or small office
 network with one or a few administrators.
 
-> **Status:** all planned features are implemented and the program is in daily use. The first release is
-> [v0.3.5](https://github.com/tomCSLK/opensecmon/releases/tag/v0.3.5). The agent
-> [opensecagent](https://github.com/tomCSLK/opensecagent) works on Debian and Ubuntu; its Windows version is in
-> progress (until then Windows computers report with a PowerShell script). The user interface is available in German
-> and English.
+> **Status:** all planned features are implemented and the program is in daily use
+> ([releases](https://github.com/tomCSLK/opensecmon/releases)). The agent
+> [opensecagent](https://github.com/tomCSLK/opensecagent) works on Debian, Ubuntu and Windows 10/11 and comes with
+> opensecmon; installing its updates from opensecmon is still to come. The user interface is available in German and
+> English.
 
 ## Features
 
@@ -61,7 +61,7 @@ Download `opensecmon_<version>-1_amd64.deb` and `SHA256SUMS` from the
 [releases](https://github.com/tomCSLK/opensecmon/releases), then:
 
 ```sh
-sha256sum -c SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
 sudo apt install ./opensecmon_<version>-1_amd64.deb
 sudo -u opensecmon opensecmon --config /etc/opensecmon/config.toml user add anna
 sudo systemctl start opensecmon
@@ -76,8 +76,7 @@ reverse proxy, users, backups, updates, uninstalling) is [`docs/operations.md`](
 
 ### In a container
 
-From the next release on, opensecmon is also an image for Docker and Podman, `ghcr.io/tomcslk/opensecmon` (amd64 and
-arm64). With [`compose.yaml`](compose.yaml) in an empty folder (set `OPENSECMON_ALLOWED_HOSTS` in it first):
+opensecmon is also an image for Docker and Podman, `ghcr.io/tomcslk/opensecmon` (amd64 and arm64). With [`compose.yaml`](compose.yaml) in an empty folder (set `OPENSECMON_ALLOWED_HOSTS` in it first):
 
 ```sh
 docker compose up -d
