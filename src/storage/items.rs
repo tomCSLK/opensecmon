@@ -12,7 +12,7 @@ use crate::storage::assets::{Checked, Input};
 use crate::storage::inventory::PackageSync;
 
 /// Replaces the entries of a computer or host (with every full report or reading). Entries of the types in `keep`
-/// stay: it could not list them this time.
+/// stay: it could not list all of them this time. Those it did list replace what was known under their id.
 pub async fn replace(
     tx: &mut sqlx::SqliteConnection,
     origin_ref: &str,
@@ -29,6 +29,14 @@ pub async fn replace(
         q = q.bind(t.as_str());
     }
     q.execute(&mut *tx).await?;
+    for i in list.iter().filter(|i| keep.contains(&i.item_type)) {
+        sqlx::query("DELETE FROM agent_items WHERE origin_ref = ? AND type = ? AND item_id = ?")
+            .bind(origin_ref)
+            .bind(i.item_type.as_str())
+            .bind(&i.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     for i in list {
         sqlx::query(
             "INSERT OR IGNORE INTO agent_items
@@ -227,7 +235,7 @@ pub async fn sync_origin(
     let rules = rules(&mut *tx).await?;
     let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT type, item_key, name, version, publisher FROM agent_items WHERE origin_ref = ?
-         ORDER BY type, item_key, item_id",
+         ORDER BY type, item_key, item_id, version",
     )
     .bind(origin_ref)
     .fetch_all(&mut *tx)

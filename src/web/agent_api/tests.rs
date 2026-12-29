@@ -695,6 +695,39 @@ async fn a_windows_computer_reports_its_system_and_it_is_matched() {
         .unwrap();
     assert_eq!(unassigned.len(), 1);
     assert_eq!(unassigned[0].name, "Windows Terminal");
+
+    // The same program in two versions (two users): both count, also with the same registry key.
+    let mut two: serde_json::Value = serde_json::from_str(&report(5100)).unwrap();
+    let firefox = two["items"][0].clone();
+    let mut old = firefox.clone();
+    old["version"] = "140.0".into();
+    old["scope"] = "user".into();
+    two["items"] = serde_json::json!([firefox, old]);
+    let send_items = async |body: &serde_json::Value| {
+        let request = report_request(Some(&token), "application/json", body.to_string());
+        let reply = send(&later(&h), request).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let versions: Vec<String> = sqlx::query_scalar(
+            "SELECT a.version FROM assets a WHERE a.product_name = 'Firefox' ORDER BY a.version",
+        )
+        .fetch_all(&h.state.pool)
+        .await
+        .unwrap();
+        versions
+    };
+    let current = firefox["version"].as_str().unwrap();
+    assert_eq!(send_items(&two).await, ["140.0", current]);
+
+    // A list that is not complete: what it names replaces the versions known under the same id, the rest stays.
+    let mut updated = two.clone();
+    updated["items"].as_array_mut().unwrap().truncate(1);
+    updated["items"][0]["version"] = "199.0".into();
+    updated["incomplete"] = serde_json::json!(["win"]);
+    assert_eq!(send_items(&updated).await, ["199.0"]);
+    updated["items"] = serde_json::json!([]);
+    assert_eq!(send_items(&updated).await, ["199.0"]);
+    updated["incomplete"] = serde_json::json!([]);
+    assert!(send_items(&updated).await.is_empty());
 }
 
 async fn open_matches(h: &Harness) -> Vec<(String, String)> {
