@@ -15,6 +15,8 @@ const MAX_DERIVED_TITLE: usize = 140;
 const MAX_REFS: usize = 200;
 const MAX_AFFECTED: usize = 200;
 const MAX_CWES: usize = 20;
+/// Most status changes kept per version range.
+const MAX_CHANGES: usize = 50;
 const MAX_VERSIONS: usize = 500;
 const MAX_CPES: usize = 50;
 const MAX_NAME: usize = 200;
@@ -290,6 +292,18 @@ fn affected_entry(a: &Value) -> Value {
                     out.insert(to.to_owned(), Value::String(clip(&value, 100)));
                 }
             }
+            // Within a range the status may change at some versions ("affected, from 1.5 on unaffected").
+            let changes: Vec<Value> = list(v, "changes")
+                .iter()
+                .take(MAX_CHANGES)
+                .filter_map(|c| {
+                    let field = |key: &str| Some(clip(&c.get(key).and_then(scalar_text)?, 100));
+                    Some(json!({ "at": field("at")?, "status": field("status")? }))
+                })
+                .collect();
+            if !changes.is_empty() {
+                out.insert("changes".to_owned(), Value::Array(changes));
+            }
             Value::Object(out)
         })
         .collect();
@@ -461,6 +475,14 @@ pub(crate) mod tests {
         let affected: Value = serde_json::from_str(&cve.affected_json).unwrap();
         assert_eq!(affected[0]["versions"][0]["less_than"], "2.4.1");
         assert_eq!(affected[0]["versions"][1]["version"], "3");
+        let entry = affected_entry(
+            &json!({ "versions": [{ "version": "11.1.0", "lessThan": "11.2",
+            "status": "affected", "changes": [{ "at": "11.1.4", "status": "unaffected" }, { "at": "x" }] }] }),
+        );
+        assert_eq!(
+            entry["versions"][0]["changes"],
+            json!([{ "at": "11.1.4", "status": "unaffected" }])
+        );
         assert_eq!(affected[0]["default"], "unaffected");
     }
 

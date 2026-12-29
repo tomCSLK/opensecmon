@@ -14,7 +14,7 @@
 //! Every run computes the full set of matches of an asset and stores the difference
 //! (`storage::matches::sync`). Texts of the sources are only compared, never interpreted.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -31,9 +31,9 @@ use crate::version::{Bound, Range, Scheme, compare, is_version};
 /// One run at a time: the scheduler (after a source changed) and the web pages (an asset changed).
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Most matches per asset; a package far behind its release would otherwise fill the inbox with
-/// thousands of old kernel CVEs. The rest is not lost: it shows once the newer ones are handled.
-const MAX_PER_ASSET: usize = 2_000;
+/// Most matches per asset, as a protection against broken data: above what a kernel two years behind its release has
+/// (about 10,000). Beyond it the least important ones are left out, see [`limit`].
+const MAX_PER_ASSET: usize = 25_000;
 /// Most results per keyword and table.
 const MAX_PER_KEYWORD: i64 = 500;
 /// Most evidence ids kept per match.
@@ -196,13 +196,46 @@ pub async fn find(pool: &SqlitePool, asset: &Asset) -> Result<Vec<Found>> {
             csaf(pool, asset, &keys, since, &mut hits, &ruled_out).await?;
         }
     }
-    let mut found = hits.into_vec();
+    let found = hits.into_vec();
     if found.len() > MAX_PER_ASSET {
-        // Keep the newest CVEs (their ids sort by year and number).
-        found.sort_by(|a, b| b.vuln.cmp(&a.vuln));
-        found.truncate(MAX_PER_ASSET);
+        tracing::warn!(
+            asset = asset.id,
+            product = %asset.product,
+            found = found.len(),
+            kept = MAX_PER_ASSET,
+            "too many matches, the least important ones are left out"
+        );
+        return limit(pool, found, MAX_PER_ASSET).await;
     }
     Ok(found)
+}
+
+/// The `max` most important matches: known to be exploited first, then by the priority of the CVE, then the newest.
+async fn limit(pool: &SqlitePool, found: Vec<Found>, max: usize) -> Result<Vec<Found>> {
+    let mut known: HashMap<String, (bool, i64)> = HashMap::new();
+    for chunk in found.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT id, kev_added IS NOT NULL, prio FROM cves WHERE id IN ({marks})");
+        let mut q = sqlx::query_as::<_, (String, bool, Option<i64>)>(&sql);
+        for f in chunk {
+            q = q.bind(&f.vuln);
+        }
+        for (id, kev, prio) in q.fetch_all(pool).await? {
+            known.insert(id, (kev, prio.unwrap_or(0)));
+        }
+    }
+    let mut ranked: Vec<((bool, i64), Found)> = found
+        .into_iter()
+        .map(|f| {
+            (
+                known.get(&f.vuln).copied().unwrap_or((false, f.base_prio)),
+                f,
+            )
+        })
+        .collect();
+    ranked.sort_by(|(a, f), (b, g)| b.cmp(a).then_with(|| g.vuln.cmp(&f.vuln)));
+    ranked.truncate(max);
+    Ok(ranked.into_iter().map(|(_, f)| f).collect())
 }
 
 /// Matches one asset and stores the outcome.
@@ -361,7 +394,7 @@ async fn distro(pool: &SqlitePool, asset: &Asset, hits: &mut Hits) -> Result<()>
     .fetch_all(pool)
     .await?;
     // Per record: the rows of Ubuntu Pro if the host has it and the record names Pro, else the plain ones.
-    let mut by_record: HashMap<i64, (Vec<&OsvRow>, Vec<&OsvRow>)> = HashMap::new();
+    let mut by_record: BTreeMap<i64, (Vec<&OsvRow>, Vec<&OsvRow>)> = BTreeMap::new();
     for r in &rows {
         let e = by_record.entry(r.seq).or_default();
         if ecosystem_is(&r.ecosystem, distro, &asset.release, false) {
@@ -415,6 +448,8 @@ async fn distro(pool: &SqlitePool, asset: &Asset, hits: &mut Hits) -> Result<()>
                     });
                 }
             }
+            // The entry of a CVE that has been withdrawn since; an advisory still has its update.
+            Some(_) if r.kind != "advisory" => {}
             _ => hits.add(Found {
                 vuln: format!("osv:{}", r.id),
                 title: r.summary.clone(),
@@ -458,7 +493,8 @@ async fn debian_ratings(
         .collect())
 }
 
-/// The CVEs of records (`osv_cves` by `record_seq`, `advisory_cves` by `advisory_seq`).
+/// The CVEs of records (`osv_cves` by `record_seq`, `advisory_cves` by `advisory_seq`), without those the CVE Program
+/// has rejected: a record that names only such CVEs has an empty list, one that names none has no entry.
 async fn cves_of(
     pool: &SqlitePool,
     table: &str,
@@ -468,13 +504,19 @@ async fn cves_of(
     let mut out: HashMap<i64, Vec<String>> = HashMap::new();
     for chunk in seqs.chunks(500) {
         let marks = vec!["?"; chunk.len()].join(",");
-        let sql = format!("SELECT {column}, cve_id FROM {table} WHERE {column} IN ({marks})");
-        let mut q = sqlx::query_as::<_, (i64, String)>(&sql);
+        let sql = format!(
+            "SELECT r.{column}, r.cve_id, COALESCE(c.state, '') = 'rejected'
+             FROM {table} r LEFT JOIN cves c ON c.id = r.cve_id WHERE r.{column} IN ({marks})"
+        );
+        let mut q = sqlx::query_as::<_, (i64, String, bool)>(&sql);
         for s in chunk {
             q = q.bind(s);
         }
-        for (seq, cve) in q.fetch_all(pool).await? {
-            out.entry(seq).or_default().push(cve);
+        for (seq, cve, rejected) in q.fetch_all(pool).await? {
+            let list = out.entry(seq).or_default();
+            if !rejected {
+                list.push(cve);
+            }
         }
     }
     Ok(out)
@@ -742,9 +784,14 @@ pub(crate) fn cna_verdict(affected: &Value, vendor: &str, product: &str, version
                 ranges.push(range.clone());
             }
             if is_version(Scheme::Generic, version) && range.contains(Scheme::Generic, version) {
+                let (status, next_fix) = status_at(v, status, version);
                 statuses.push(status.to_owned());
-                if status == "affected" && !lt.is_empty() && lt != "*" {
-                    fixed = lt.to_owned();
+                if status == "affected" {
+                    if let Some(at) = next_fix {
+                        fixed = at.to_owned();
+                    } else if !lt.is_empty() && lt != "*" {
+                        fixed = lt.to_owned();
+                    }
                 }
             }
         }
@@ -791,6 +838,27 @@ pub(crate) fn cna_verdict(affected: &Value, vendor: &str, product: &str, version
     } else {
         Verdict::NotAffected
     }
+}
+
+/// The status of `version` inside a range of a CVE record whose status changes at some versions (`changes`), and the
+/// next version from which it is unaffected, if the changes name one.
+fn status_at<'a>(range: &'a Value, status: &'a str, version: &str) -> (&'a str, Option<&'a str>) {
+    let mut changes: Vec<(&str, &str)> = range
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| (text(c, "at"), text(c, "status")))
+        .filter(|(at, _)| is_version(Scheme::Generic, at))
+        .collect();
+    changes.sort_by(|a, b| compare(Scheme::Generic, a.0, b.0));
+    let later = changes.partition_point(|(at, _)| compare(Scheme::Generic, at, version).is_le());
+    let status = later.checked_sub(1).map_or(status, |i| changes[i].1);
+    let next_fix = changes[later..]
+        .iter()
+        .find(|(_, s)| *s == "unaffected")
+        .map(|(at, _)| *at);
+    (status, next_fix)
 }
 
 /// How the affected range below a version ends.
@@ -953,7 +1021,9 @@ fn csaf_cpe_vendor(cpe: &str) -> Option<String> {
 
 /// The BSI writes one range as two products, ">=5.4" and "<7.1p2" (often only one of them marked as
 /// affected). Half-open ranges of both directions are therefore paired into closed ones; a lower bound
-/// alone would match every later version.
+/// alone would match every later version. With several branches (">=13.0.0", "<13.0.11", ">=13.1.0", "<13.1.8")
+/// every upper bound belongs to the lower bounds above the next smaller upper bound. If there are none, it goes with
+/// the nearest lower bound below; what the smaller upper bound fixes is then left to [`fixed_in_branch`].
 fn pair_bounds(ranges: Vec<Range>) -> Vec<Range> {
     let (lower, rest): (Vec<Range>, Vec<Range>) = ranges
         .into_iter()
@@ -966,20 +1036,55 @@ fn pair_bounds(ranges: Vec<Range>) -> Vec<Range> {
         out.extend(upper);
         return out;
     }
-    for l in &lower {
-        for u in &upper {
-            let (Some(start), Some(end)) = (&l.start, &u.end) else {
-                continue;
-            };
-            if compare(Scheme::Generic, &start.version, &end.version).is_lt() {
-                out.push(Range {
-                    start: Some(start.clone()),
-                    end: Some(end.clone()),
-                });
-            }
-        }
+    let by_version = |a: &Bound, b: &Bound| compare(Scheme::Generic, &a.version, &b.version);
+    let mut starts: Vec<Bound> = lower.into_iter().filter_map(|r| r.start).collect();
+    starts.sort_by(by_version);
+    let mut ends: Vec<Bound> = upper.into_iter().filter_map(|r| r.end).collect();
+    ends.sort_by(|a, b| by_version(a, b).then(b.inclusive.cmp(&a.inclusive)));
+    ends.dedup_by(|a, b| by_version(a, b).is_eq());
+    let mut below = 0;
+    for end in ends {
+        let next = starts.partition_point(|s| by_version(s, &end).is_lt());
+        // The first start above the previous end, else the last one below it.
+        let start = if next > below {
+            starts.get(below)
+        } else {
+            next.checked_sub(1).and_then(|i| starts.get(i))
+        };
+        out.push(Range {
+            start: start.cloned(),
+            end: Some(end),
+        });
+        below = next;
     }
     out
+}
+
+/// Whether an advisory with several branches fixes `version` in its own one: it differs only in the last part from a
+/// version that ends another range ("<13.0.11" for 13.0.11 or 13.0.12), and `range` starts before that end.
+fn fixed_in_branch(ranges: &[Range], range: &Range, version: &str) -> bool {
+    let branch = |v: &str| v.trim().rsplit_once('.').map(|(b, _)| b.to_owned());
+    let Some(own) = branch(version) else {
+        return false;
+    };
+    ranges
+        .iter()
+        .filter_map(|r| r.end.as_ref())
+        .filter(|e| !e.inclusive && branch(&e.version).as_ref() == Some(&own))
+        .any(|e| {
+            compare(Scheme::Generic, &e.version, version).is_le()
+                && range
+                    .start
+                    .as_ref()
+                    .is_none_or(|s| compare(Scheme::Generic, &s.version, &e.version).is_lt())
+        })
+}
+
+/// The range of an advisory that affects `version`, if any.
+fn csaf_hit<'a>(ranges: &'a [Range], version: &str) -> Option<&'a Range> {
+    ranges
+        .iter()
+        .find(|r| r.contains(Scheme::Generic, version) && !fixed_in_branch(ranges, r, version))
 }
 
 /// The version ranges the rows of one advisory mark as affected.
@@ -1000,10 +1105,14 @@ fn csaf_affected(r: &CsafRow) -> bool {
 /// only the upper end per branch ("<7.24.2", "<7.25 beta 3"), so a fixed version of one branch lies below the
 /// end of the next one.
 fn csaf_precise(rows: &[&CsafRow], version: &str) -> bool {
+    let ranges = csaf_ranges(rows);
     is_version(Scheme::Generic, version)
-        && csaf_ranges(rows)
-            .iter()
-            .any(|r| r.start.is_some() && r.end.is_some() && r.contains(Scheme::Generic, version))
+        && ranges.iter().any(|r| {
+            r.start.is_some()
+                && r.end.is_some()
+                && r.contains(Scheme::Generic, version)
+                && !fixed_in_branch(&ranges, r, version)
+        })
 }
 
 /// What the rows of one advisory say about `version`.
@@ -1025,7 +1134,7 @@ fn csaf_verdict(rows: &[&CsafRow], version: &str) -> Verdict {
             .unwrap_or_default()
     };
     if known && !ranges.is_empty() {
-        return if ranges.iter().any(|r| r.contains(Scheme::Generic, version)) {
+        return if csaf_hit(&ranges, version).is_some() {
             Verdict::Affected {
                 checked: true,
                 fixed: fixed_after(version),
@@ -1094,7 +1203,8 @@ async fn csaf(
             || csaf_cpe_vendor(&r.cpe).is_some_and(|v| vendors.contains(&v.as_str()))
             || vendors.iter().any(|v| r.product.starts_with(*v))
     };
-    let mut by_advisory: HashMap<i64, Vec<&CsafRow>> = HashMap::new();
+    // In a fixed order: with several advisories to a CVE the first one names the fixed version.
+    let mut by_advisory: BTreeMap<i64, Vec<&CsafRow>> = BTreeMap::new();
     for r in rows.iter().filter(|r| vendor_fits(r)) {
         by_advisory.entry(r.advisory_seq).or_default().push(r);
     }
@@ -1133,7 +1243,9 @@ async fn csaf(
                     hits.add(found(cve.clone(), String::new()));
                 }
             }
-            _ => hits.add(found(format!("adv:{seq}"), r.title.clone())),
+            // Names only CVEs that have been withdrawn since.
+            Some(_) => {}
+            None => hits.add(found(format!("adv:{seq}"), r.title.clone())),
         }
     }
     Ok(())
@@ -1436,6 +1548,7 @@ mod tests {
                  ('CVE-2023-30800', 'published', 1799900000000, '[{"vendor":"MikroTik","product":"RouterOS","default":"affected","versions":[
                     {"version":"6.49.10","status":"unaffected"},{"version":"6.49.9","status":"affected"}]}]'),
                  ('CVE-2026-1', 'published', 1799900000000, '[]'),
+                 ('CVE-2026-9', 'rejected', 1799900000000, '[]'),
                  ('CVE-2026-2', 'published', 1799900000000, '[{"vendor":"Mikrotik","product":"RouterOS","default":"unaffected","versions":[
                     {"version":"7.0","less_than":"7.24.2","status":"affected"}]}]');
                INSERT INTO cve_products VALUES
@@ -1447,13 +1560,15 @@ mod tests {
                  '[{"nodes":[{"cpeMatch":[{"criteria":"cpe:2.3:o:mikrotik:routeros:*:*:*:*:-:*:*:*","vulnerable":true,"versionStartIncluding":"6.0","versionEndExcluding":"6.49.10"}]}]}]');
                INSERT INTO advisories (seq, provider_id, source, url, tracking_id, display_id, title, severity, published_ms, fetched_ms) VALUES
                  (1, 1, 'bsi', 'u1', 'W-1', 'WID-SEC-2026-3193', 'RouterOS', 'high', 0, 0),
-                 (2, 1, 'bsi', 'u2', 'W-2', 'WID-SEC-2026-2', 'RouterOS', 'high', 0, 0);
-               INSERT INTO advisory_cves VALUES (1, 'CVE-2026-86060'), (1, 'CVE-2026-1'), (2, 'CVE-2026-2');
+                 (2, 1, 'bsi', 'u2', 'W-2', 'WID-SEC-2026-2', 'RouterOS', 'high', 0, 0),
+                 (3, 1, 'bsi', 'u3', 'W-3', 'WID-SEC-2026-9', 'RouterOS', 'high', 0, 0);
+               INSERT INTO advisory_cves VALUES (1, 'CVE-2026-86060'), (1, 'CVE-2026-1'), (2, 'CVE-2026-2'), (3, 'CVE-2026-9');
                INSERT INTO advisory_products (advisory_seq, product_id, vendor, product, vendor_name, product_name, name, version, version_range, status) VALUES
                  (1, 'P1', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '<6.49.21', 1, 'affected'),
                  (1, 'P2', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '<7.24.2', 1, 'affected'),
                  (1, 'P3', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '<7.25 beta 3', 1, 'affected'),
-                 (2, 'P1', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '7.24-7.24.9', 1, 'affected');"#,
+                 (2, 'P1', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '7.24-7.24.9', 1, 'affected'),
+                 (3, 'P1', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '<8', 1, 'affected');"#,
         )
         .await;
         let found = |version: &'static str| {
@@ -1480,11 +1595,16 @@ mod tests {
         let hit = |id: &str, method| (id.to_owned(), method);
         assert_eq!(
             found("7.24.6").await,
+            [hit("CVE-2026-2", Method::Csaf)],
+            "the coarse advisory fixes its branch in 7.24.2; the one with a closed range counts"
+        );
+        assert_eq!(
+            found("7.23.9").await,
             [
                 hit("CVE-2026-1", Method::Csaf),
-                hit("CVE-2026-2", Method::Csaf)
+                hit("CVE-2026-2", Method::Cna)
             ],
-            "only what no range rules out, and the advisory with a closed range"
+            "a branch the advisory does not name, and only what no range rules out"
         );
         assert_eq!(
             found("7.24.1").await,
@@ -1571,6 +1691,100 @@ mod tests {
             csaf_verdict(&split, "7.0p1"),
             Verdict::Affected { checked: true, .. }
         ));
+    }
+
+    #[test]
+    fn several_branches_of_an_advisory_are_kept_apart() {
+        let affected = |bounds: &[&str], version: &str| {
+            let rows: Vec<CsafRow> = bounds
+                .iter()
+                .map(|b| csaf_row(b, true, "affected"))
+                .collect();
+            let rows: Vec<&CsafRow> = rows.iter().collect();
+            csaf_verdict(&rows, version) != Verdict::NotAffected
+        };
+        // WID-SEC-2026-4070 (Grafana): every branch with both ends.
+        let grafana = [
+            ">=13.1.0", ">=13.2.0", "<13.0.11", "<13.1.8", "<13.2.4", ">=11.6.0", "<12.4.13",
+            ">=13.0.0", ">=13.0.0",
+        ];
+        for v in ["11.6.0", "12.4.12", "13.0.10", "13.1.0", "13.2.3"] {
+            assert!(affected(&grafana, v), "{v}");
+        }
+        for v in [
+            "11.5.9", "12.4.13", "12.9", "13.0.11", "13.1.8", "13.2.4", "14.0",
+        ] {
+            assert!(!affected(&grafana, v), "{v}");
+        }
+        // WID-SEC-2026-1292 (Prometheus): one start, two fixed branches; the versions between them are affected.
+        let prometheus = ["<3.5.3", "<3.11.3", ">=2.49.0"];
+        for v in ["2.49.0", "3.5.2", "3.6.0", "3.11.2"] {
+            assert!(affected(&prometheus, v), "{v}");
+        }
+        for v in ["2.48.1", "3.5.3", "3.5.4", "3.11.3"] {
+            assert!(!affected(&prometheus, v), "{v}");
+        }
+        // WID-SEC-2026-2491 (FFmpeg): several starts, one end.
+        let ffmpeg = ["<=8.1.2", ">=2.1", ">=8.0", ">=0.6.3"];
+        assert!(affected(&ffmpeg, "0.7") && affected(&ffmpeg, "8.1.2"));
+        assert!(!affected(&ffmpeg, "8.1.3") && !affected(&ffmpeg, "0.6"));
+    }
+
+    #[test]
+    fn status_changes_within_a_range_count() {
+        let record: Value = serde_json::from_str(
+            r#"[{"vendor":"V","product":"P","default":"unaffected","versions":[
+                 {"version":"11.1.0","less_than":"11.2","status":"affected","changes":[
+                   {"at":"11.1.4-h7","status":"unaffected"},{"at":"11.1.0","status":"affected"}]}]}]"#,
+        )
+        .unwrap();
+        let verdict = |version: &str| cna_verdict(&record, "v", "p", version);
+        assert_eq!(
+            verdict("11.1.4-h1"),
+            Verdict::Affected {
+                checked: true,
+                fixed: "11.1.4-h7".into()
+            }
+        );
+        assert_eq!(verdict("11.1.4-h7"), Verdict::RuledOut);
+        assert_eq!(verdict("11.1.5"), Verdict::RuledOut);
+    }
+
+    #[tokio::test]
+    async fn rejected_cves_and_the_limit() {
+        let (pool, _dir) = pool().await;
+        exec(
+            &pool,
+            "INSERT INTO cves (id, state, prio, kev_added) VALUES
+               ('CVE-2024-1', 'published', 40, '2026-01-01'), ('CVE-2025-2', 'published', 90, NULL),
+               ('CVE-2026-3', 'published', 10, NULL), ('CVE-2026-4', 'rejected', 0, NULL);
+             INSERT INTO osv_records (seq, id, source, kind, modified, modified_ms, fetched_ms) VALUES
+               (1, 'UBUNTU-CVE-2026-4', 'ubuntu', 'cve', '', 0, 0),
+               (2, 'UBUNTU-CVE-2026-3', 'ubuntu', 'cve', '', 0, 0);
+             INSERT INTO osv_cves (record_seq, cve_id) VALUES (1, 'CVE-2026-4'), (2, 'CVE-2026-3');",
+        )
+        .await;
+        let cves = cves_of(&pool, "osv_cves", "record_seq", &[1, 2, 3])
+            .await
+            .unwrap();
+        assert_eq!(cves.get(&1), Some(&Vec::new()), "known, but rejected");
+        assert_eq!(cves.get(&2), Some(&vec!["CVE-2026-3".to_owned()]));
+        assert_eq!(cves.get(&3), None);
+
+        let hits = ["CVE-2024-1", "CVE-2025-2", "CVE-2026-3"]
+            .map(|v| product_hit(v, Confidence::High, Method::Distro, String::new()))
+            .to_vec();
+        let kept: Vec<String> = limit(&pool, hits, 2)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.vuln)
+            .collect();
+        assert_eq!(
+            kept,
+            ["CVE-2024-1", "CVE-2025-2"],
+            "exploited, then by priority"
+        );
     }
 
     #[test]
