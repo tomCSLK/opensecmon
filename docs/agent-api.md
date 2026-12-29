@@ -246,11 +246,11 @@ Windows:
 | `dpkg` | Linux with dpkg: the package lines exactly as in form a), without `os-release`. |
 | `items` | Software outside dpkg (at most 50,000 entries together with `dpkg`). |
 | `items[].type` | `snap`, `flatpak`, `win` (an entry under `…\CurrentVersion\Uninstall`, 32 and 64 bit, machine and user; also a Python registered under `Software\Python\PythonCore\<tag>` (PEP 514) that has no Uninstall entry, as the Python install manager installs them), `appx` (Store apps). Unknown types are skipped and counted in the warnings. |
-| `items[].id` | Stable identifier: the snap name, the Flatpak application ID, the registry key name of the Uninstall entry (`Python\PythonCore\<tag>` for a Python from PEP 514), the package family name of an appx. |
+| `items[].id` | Stable identifier: the snap name, the Flatpak application ID, the registry key name of the Uninstall entry (`Python\PythonCore\<tag>` for a Python from PEP 514), the package family name of an appx. A program installed in two versions (by two users, or in 32 and 64 bit) is sent once per version with the same `id`; opensecmon up to 0.3.9 keeps only the first of them. A second instance of a snap (`firefox_work`) is sent under the name of the snap. |
 | `items[].name`, `version`, `publisher` | As the system shows them (at most 200, 100 and 200 characters). |
 | `items[].winget_id` | Windows, where known: the winget package identifier (a better key than the display name). |
 | `items[].scope` | `machine` or `user` (installed for one user only). The user is never named. |
-| `incomplete` | Optional, since opensecmon 0.3.9: the types of `items` that could not be listed this time (`["appx"]`); the entries of these types known from the last report stay instead of counting as removed. Unknown types are ignored, and so is the field by older opensecmon. |
+| `incomplete` | Optional, since opensecmon 0.3.9: the types of `items` that could not be listed this time (`["appx"]`); the entries of these types known from the last report stay instead of counting as removed, unless `items` names their `id` (then what it says replaces them, since 0.3.10). Unknown types are ignored, and so is the field by older opensecmon. |
 
 Nothing else is sent: no user names, no paths, no serial numbers, no network details.
 
@@ -346,7 +346,7 @@ Every error is a JSON document `{"error": "<code>", "message": "<English text>"}
 | 429 | `too_many_requests` | Reported too often or too many wrong codes; `Retry-After` says how long to wait. | Waits as told. |
 | 503 | `busy` | The database is busy (e.g. while it is made smaller); `Retry-After` says how long to wait. | Waits as told. |
 
-After network errors the agent waits 5, 15 and 60 minutes, then its normal interval.
+After failed reports in a row the agent waits 5, 15 and then always 60 minutes, until one works again.
 
 ## Limits
 

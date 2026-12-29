@@ -84,6 +84,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- A program installed in two versions on one computer (by two users, or in 32 and 64 bit) was kept only once if both had
+  the same identifier, so vulnerabilities of the other version were missed. Both are kept now (migration `0022`).
+- A program updated while its list was reported as incomplete kept its old version.
+- Snaps installed several times (`firefox_work`) were left out by the SSH import and the script.
 - An asset kept only its 2,000 newest matches: an old kernel lost thousands of them without a word. The limit
   is 25,000 now, exploited and high-priority vulnerabilities come first, and reaching it is logged.
 - The NVD feed of a new year does not exist in the first days of January; that no longer fails the whole source.
