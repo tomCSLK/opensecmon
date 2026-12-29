@@ -865,8 +865,6 @@ fn vector_parts(t: Lang, vector: &str) -> Vec<VectorPart> {
 // "cvss-S-C" "cvss-C" "cvss-C-H" "cvss-C-L" "cvss-C-N" "cvss-I" "cvss-I-H" "cvss-I-L" "cvss-I-N"
 // "cvss-A" "cvss-A-H" "cvss-A-L" "cvss-A-N"
 
-/// The affected versions of a CVE record (`affected` in cvelistV5), as short ranges: `< 8.20`,
-/// `≥ 1.0, < 2.0`, `= 1.2.3`.
 /// "Vendor Product", without placeholders and without the vendor when the product already starts with it
 /// ("Red Hat" + "Red Hat Enterprise Linux 9" → "Red Hat Enterprise Linux 9").
 pub(crate) fn product_name(vendor: &str, product: &str) -> String {
@@ -887,6 +885,8 @@ pub(crate) fn product_name(vendor: &str, product: &str) -> String {
     }
 }
 
+/// The affected versions of a CVE record (`affected` in cvelistV5), as short ranges: `< 8.20`,
+/// `≥ 1.0, < 2.0`, `= 1.2.3`.
 fn affected_view(t: Lang, json: &str) -> Vec<AffectedView> {
     let items: Vec<Value> = serde_json::from_str(json).unwrap_or_default();
     let s = |v: &Value, k: &str| {

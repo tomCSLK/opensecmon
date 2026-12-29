@@ -120,10 +120,8 @@ pub async fn page(
     Query(query): Query<AuditQuery>,
 ) -> Result<Html<String>> {
     let t = user.lang;
-    let mut entries = store::list(&state.pool, SHOWN).await?;
-    if let Some(name) = query.user.as_deref().filter(|n| !n.is_empty()) {
-        entries.retain(|e| e.user == name);
-    }
+    let name = query.user.as_deref().filter(|n| !n.is_empty());
+    let entries = store::list(&state.pool, name, SHOWN).await?;
     let rows = entries
         .into_iter()
         .map(|e| {
@@ -179,7 +177,7 @@ mod tests {
     const TYPED_IN_NAME: &str = "passwort-im-benutzerfeld";
 
     async fn entries(h: &Harness) -> Vec<store::Entry> {
-        store::list(&h.state.pool, 1_000).await.unwrap()
+        store::list(&h.state.pool, None, 1_000).await.unwrap()
     }
 
     fn has(entries: &[store::Entry], action: Action, kind: Kind, name: &str) -> bool {
@@ -284,6 +282,11 @@ mod tests {
         let en = send(&h.app, accepting(get("/settings/audit", Some(&bert)), "en")).await;
         assert_eq!(de.status, StatusCode::OK);
         assert!(de.body.contains("Passwort geändert"));
+        // Filtered by user in the database, before the limit.
+        let own = store::list(&h.state.pool, Some("bert"), 2).await.unwrap();
+        assert!(own.len() == 2 && own.iter().all(|e| e.user == "bert"));
+        let filtered = send(&h.app, get("/settings/audit?user=bert", Some(&bert))).await;
+        assert!(!filtered.body.contains("Passwort geändert"));
         let stored: String = entries(&h)
             .await
             .iter()

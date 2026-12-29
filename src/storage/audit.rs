@@ -64,11 +64,12 @@ type Row = (
 );
 
 /// The newest `limit` entries, newest first (entries of unknown actions or kinds are skipped).
-pub async fn list(pool: &SqlitePool, limit: u32) -> Result<Vec<Entry>> {
+pub async fn list(pool: &SqlitePool, user: Option<&str>, limit: u32) -> Result<Vec<Entry>> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, ts_ms, user_name, address, action, kind, object_id, object_name, detail \
-         FROM audit_log ORDER BY ts_ms DESC, id DESC LIMIT ?",
+         FROM audit_log WHERE ?1 IS NULL OR user_name = ?1 ORDER BY ts_ms DESC, id DESC LIMIT ?2",
     )
+    .bind(user)
     .bind(limit)
     .fetch_all(pool)
     .await?;

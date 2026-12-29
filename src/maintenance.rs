@@ -126,7 +126,7 @@ mod tests {
             audit::insert(&pool, &entry).await.unwrap();
         }
         run_once(&pool, 30, None, now).await;
-        let left = audit::list(&pool, 10).await.unwrap();
+        let left = audit::list(&pool, None, 10).await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].ts_ms, (now - 10 * 86_400) * 1000);
     }

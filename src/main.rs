@@ -167,6 +167,13 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Command::Backup { target } = &command {
+        // Opening would create an empty database, and the backup of that would look like a good one.
+        if !config.database_path.is_file() {
+            bail!(
+                "there is no database at {} (config key database_path)",
+                config.database_path.display()
+            );
+        }
         let pool = storage::connect(&config.database_path)
             .await
             .context("opening database")?;
@@ -424,6 +431,9 @@ async fn manage_users(pool: &SqlitePool, cmd: UserCommand) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Most bytes read for a password from standard input.
+const MAX_PASSWORD_INPUT: u64 = 1024;
+
 /// Prompts twice on a terminal; reads a single line from stdin when piped.
 fn read_new_password() -> anyhow::Result<String> {
     let password = if std::io::stdin().is_terminal() {
@@ -435,7 +445,12 @@ fn read_new_password() -> anyhow::Result<String> {
         first
     } else {
         let mut line = String::new();
-        std::io::stdin().take(1024).read_to_string(&mut line)?;
+        std::io::stdin()
+            .take(MAX_PASSWORD_INPUT + 1)
+            .read_to_string(&mut line)?;
+        if line.len() as u64 > MAX_PASSWORD_INPUT {
+            bail!("the password on standard input is longer than {MAX_PASSWORD_INPUT} bytes");
+        }
         line.lines().next().unwrap_or_default().to_owned()
     };
     auth::validate_password(&password).map_err(|m| anyhow::anyhow!(Lang::En.msg(&m)))?;

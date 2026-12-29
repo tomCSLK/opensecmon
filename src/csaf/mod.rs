@@ -192,7 +192,6 @@ struct RawFeedRef {
     url: String,
 }
 
-/// Reads a provider-metadata.json.
 /// A directory distribution whose path names a restricted TLP level (`…/green/`, `…/tlp-amber/`).
 fn restricted_dir(url: &str) -> bool {
     url.trim_end_matches('/')
@@ -207,6 +206,7 @@ fn restricted_dir(url: &str) -> bool {
         })
 }
 
+/// Reads a provider-metadata.json.
 pub fn parse_metadata(bytes: &[u8]) -> Result<Metadata, String> {
     let raw: RawMetadata = serde_json::from_slice(bytes)
         .map_err(|e| format!("the provider metadata is not valid JSON: {e}"))?;

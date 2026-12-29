@@ -138,7 +138,6 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Where downloads of the sources are kept while they are processed: `downloads/` next to the database.
     /// The time zone of reports and mails: `time_zone`, else the system's.
     pub fn zone(&self) -> jiff::tz::TimeZone {
         self.time_zone
@@ -147,6 +146,7 @@ impl Config {
             .unwrap_or_else(jiff::tz::TimeZone::system)
     }
 
+    /// Where downloads of the sources are kept while they are processed: `downloads/` next to the database.
     pub fn download_dir(&self) -> PathBuf {
         self.database_path
             .parent()
