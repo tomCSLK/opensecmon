@@ -152,7 +152,7 @@ pub async fn change_password(
     // Counts as failed until verified, like a sign-in (`LoginThrottle::begin_attempt`).
     if state
         .login_throttle
-        .begin_attempt(now_ms, &user.username, None)
+        .begin_attempt(now_ms, &user.username, user.address)
         .is_err()
     {
         return refuse(user.lang.get("account-too-many-attempts"));
@@ -170,7 +170,9 @@ pub async fn change_password(
         tracing::info!(user = %user.username, "own password change refused: wrong current password");
         return refuse(user.lang.get("account-current-wrong"));
     }
-    state.login_throttle.record_success(&user.username, None);
+    state
+        .login_throttle
+        .record_success(&user.username, user.address);
     if let Err(message) = auth::validate_password(&form.password) {
         return refuse(user.lang.msg(&message));
     }
@@ -180,7 +182,10 @@ pub async fn change_password(
     if form.password == form.current {
         return refuse(user.lang.get("account-password-unchanged"));
     }
-    let hash = auth::hash_password(&form.password)?;
+    let password = form.password;
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|e| Error::Internal(format!("password hash task failed: {e}")))??;
     let keep = cookie_value(&headers, SESSION_COOKIE).map(|t| auth::token_hash(&t));
     store::change_password(&state.pool, user.id, &hash, keep.as_deref()).await?;
     tracing::info!(user = %user.username, "own password changed");

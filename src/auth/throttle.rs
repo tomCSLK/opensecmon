@@ -76,9 +76,10 @@ fn user_key(username: &str) -> String {
         .collect()
 }
 
-/// Groups IPv6 addresses by /64 so a single host cannot rotate through its whole prefix.
+/// Groups IPv6 addresses by /64 so a single host cannot rotate through its whole prefix. IPv4 clients of an
+/// IPv6 listener (`::ffff:192.0.2.1`) count as their IPv4 address: they would all share one prefix.
 fn address_key(ip: Option<IpAddr>) -> IpAddr {
-    match ip {
+    match ip.map(|ip| ip.to_canonical()) {
         Some(IpAddr::V6(v6)) => {
             let s = v6.segments();
             IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
@@ -200,7 +201,9 @@ pub fn client_ip(
             ClientIpHeader::XForwardedFor => ("x-forwarded-for", true),
             ClientIpHeader::XRealIp => ("x-real-ip", false),
         };
-        let value = headers.get(name)?.to_str().ok()?;
+        // A proxy may add a line of its own instead of extending the one the client sent: only the last line is
+        // the proxy's.
+        let value = headers.get_all(name).iter().next_back()?.to_str().ok()?;
         let entry = if last_entry {
             value.rsplit(',').next()?
         } else {
@@ -208,7 +211,7 @@ pub fn client_ip(
         };
         entry.trim().parse::<IpAddr>().ok()
     });
-    from_header.or(peer)
+    from_header.or(peer).map(|ip| ip.to_canonical())
 }
 
 #[cfg(test)]
@@ -387,6 +390,34 @@ mod tests {
         assert_eq!(
             client_ip(peer, &v6, Some(ClientIpHeader::XRealIp)),
             ip("2001:db8::1")
+        );
+    }
+
+    #[test]
+    fn of_several_header_lines_only_the_last_one_is_the_proxys() {
+        let peer = ip("127.0.0.1");
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
+        h.append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(
+            client_ip(peer, &h, Some(ClientIpHeader::XForwardedFor)),
+            ip("203.0.113.9")
+        );
+    }
+
+    #[test]
+    fn ipv4_clients_of_an_ipv6_listener_are_told_apart() {
+        let t = LoginThrottle::default();
+        for i in 0..10 {
+            fail(&t, T0 + i, &format!("u{i}"), "::ffff:192.0.2.66");
+        }
+        assert!(t.check(T0 + 10, "x", ip("::ffff:192.0.2.66")).is_err());
+        assert!(t.check(T0 + 10, "x", ip("192.0.2.66")).is_err());
+        assert_eq!(t.check(T0 + 10, "x", ip("::ffff:192.0.2.10")), Ok(()));
+        // They also show and count as IPv4 elsewhere (log, `agent_networks`).
+        assert_eq!(
+            client_ip(ip("::ffff:192.0.2.10"), &HeaderMap::new(), None),
+            ip("192.0.2.10")
         );
     }
 
