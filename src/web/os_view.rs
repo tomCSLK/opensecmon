@@ -615,9 +615,13 @@ fn row(
         .take(10)
         .map(|a| {
             let (class, state) = match cna_verdict(affected, &a.vendor, &a.product, &a.version) {
-                Verdict::Affected { checked: true, .. } => ("err", t.get("os-own-affected")),
-                Verdict::Affected { checked: false, .. } => ("warn", t.get("os-own-unchecked")),
-                Verdict::NotAffected => ("ok", t.get("os-own-ok")),
+                Verdict::Affected { checked: true, .. } | Verdict::ByDefault => {
+                    ("err", t.get("os-own-affected"))
+                }
+                Verdict::Affected { checked: false, .. } | Verdict::AfterLastKnown => {
+                    ("warn", t.get("os-own-unchecked"))
+                }
+                Verdict::NotAffected | Verdict::RuledOut => ("ok", t.get("os-own-ok")),
             };
             OwnMark {
                 name: a.name.clone(),

@@ -14,7 +14,7 @@
 //! Every run computes the full set of matches of an asset and stores the difference
 //! (`storage::matches::sync`). Texts of the sources are only compared, never interpreted.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -85,11 +85,16 @@ impl Hits {
 pub(crate) enum Verdict {
     /// Affected; `checked`: the version lies in a range the source gives (else: the source names the
     /// product without usable versions, or the asset has no version).
-    Affected {
-        checked: bool,
-        fixed: String,
-    },
+    Affected { checked: bool, fixed: String },
+    /// Affected only because the CVE record says so for every version it does not list (`defaultStatus`).
+    ByDefault,
+    /// As [`Self::ByDefault`], but the version follows the last one of its branch the record knows to be affected
+    /// (`lessThanOrEqual`): fixed since, or without a fix so far.
+    AfterLastKnown,
+    /// Nothing says that the version is affected.
     NotAffected,
+    /// The source gives version ranges for the product, and the version lies outside all of them.
+    RuledOut,
 }
 
 /// Products that the NVD and the CNA of the vendor name differently (vendor, then the names): an asset under one
@@ -158,11 +163,37 @@ pub async fn find(pool: &SqlitePool, asset: &Asset) -> Result<Vec<Found>> {
             {
                 keys.push(k);
             }
+            // The order matters: what the ranges of the NVD rule out, a statement of the CVE record without
+            // a range does not bring back, and what either rules out, a coarse advisory does not.
+            let mut ruled_out = HashSet::new();
             for (vendor, product) in &keys {
-                nvd(pool, asset, vendor, product, since, &mut hits).await?;
-                cna(pool, asset, vendor, product, since, &mut hits).await?;
+                nvd(
+                    pool,
+                    asset,
+                    vendor,
+                    product,
+                    since,
+                    &mut hits,
+                    &mut ruled_out,
+                )
+                .await?;
             }
-            csaf(pool, asset, &keys, since, &mut hits).await?;
+            let mut by_record = HashSet::new();
+            for (vendor, product) in &keys {
+                cna(
+                    pool,
+                    asset,
+                    vendor,
+                    product,
+                    since,
+                    &mut hits,
+                    &ruled_out,
+                    &mut by_record,
+                )
+                .await?;
+            }
+            ruled_out.extend(by_record);
+            csaf(pool, asset, &keys, since, &mut hits, &ruled_out).await?;
         }
     }
     let mut found = hits.into_vec();
@@ -456,6 +487,10 @@ async fn cves_of(
 pub(crate) fn nvd_verdict(configs: &Value, vendor: &str, product: &str, version: &str) -> Verdict {
     let mut checked = false;
     let mut unchecked = false;
+    // Whether a real range was compared (a list of single versions is often incomplete and rules out nothing).
+    let mut ranged = false;
+    // Whether single updates are named ("2023", "update10"); own versions are written in other ways ("2023.10").
+    let mut updates = false;
     let mut fixed: Option<String> = None;
     let mut hit = false;
     let matches = configs
@@ -499,6 +534,7 @@ pub(crate) fn nvd_verdict(configs: &Value, vendor: &str, product: &str, version:
             let full = if matches!(update, "*" | "-" | "") {
                 cpe_version
             } else {
+                updates = true;
                 format!("{cpe_version}{update}")
             };
             Some(Range::exact(&full))
@@ -512,6 +548,7 @@ pub(crate) fn nvd_verdict(configs: &Value, vendor: &str, product: &str, version:
             continue;
         };
         checked = true;
+        ranged |= range.end.is_some() && range.start != range.end;
         if range.contains(Scheme::Generic, version) {
             hit = true;
             if let Some(end) = range
@@ -527,6 +564,8 @@ pub(crate) fn nvd_verdict(configs: &Value, vendor: &str, product: &str, version:
             checked: true,
             fixed: fixed.unwrap_or_default(),
         }
+    } else if ranged && !unchecked && !updates {
+        Verdict::RuledOut
     } else if checked {
         Verdict::NotAffected
     } else if unchecked {
@@ -546,6 +585,7 @@ async fn nvd(
     product: &str,
     since: i64,
     hits: &mut Hits,
+    ruled_out: &mut HashSet<String>,
 ) -> Result<()> {
     let rows: Vec<PackedRow> = sqlx::query_as(
         "SELECT n.cve_id, n.configs, n.configs_z, c.published_ms
@@ -562,12 +602,17 @@ async fn nvd(
         let configs = crate::storage::packed::text(configs, configs_z);
         let configs: Value = serde_json::from_str(&configs).unwrap_or(Value::Null);
         let verdict = nvd_verdict(&configs, vendor, product, &asset.version);
+        if verdict == Verdict::RuledOut {
+            ruled_out.insert(cve);
+            continue;
+        }
         add_product_hit(hits, &cve, verdict, Method::Nvd, published, since);
     }
     Ok(())
 }
 
-/// Adds a CVE match of a product: checked → high, unchecked → medium if recent enough.
+/// Adds a CVE match of a product: checked → high, unchecked → medium if recent enough, after the last version
+/// known to be affected → medium.
 fn add_product_hit(
     hits: &mut Hits,
     cve: &str,
@@ -576,8 +621,14 @@ fn add_product_hit(
     published: Option<i64>,
     since: i64,
 ) {
-    let Verdict::Affected { checked, fixed } = verdict else {
-        return;
+    let (checked, fixed) = match verdict {
+        Verdict::Affected { checked, fixed } => (checked, fixed),
+        Verdict::ByDefault => (true, String::new()),
+        Verdict::AfterLastKnown => {
+            hits.add(product_hit(cve, Confidence::Medium, method, String::new()));
+            return;
+        }
+        Verdict::NotAffected | Verdict::RuledOut => return,
     };
     let confidence = if checked {
         Confidence::High
@@ -586,7 +637,11 @@ fn add_product_hit(
     } else {
         return;
     };
-    hits.add(Found {
+    hits.add(product_hit(cve, confidence, method, fixed));
+}
+
+fn product_hit(cve: &str, confidence: Confidence, method: Method, fixed: String) -> Found {
+    Found {
         vuln: cve.to_owned(),
         title: String::new(),
         confidence,
@@ -595,7 +650,7 @@ fn add_product_hit(
         evidence: Vec::new(),
         base_prio: 0,
         rating: Rating::None,
-    });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -617,6 +672,11 @@ pub(crate) fn cna_verdict(affected: &Value, vendor: &str, product: &str, version
     let mut parseable = false;
     let mut named_affected = false;
     let mut default_affected = false;
+    // Whether every entry says "unaffected" for the versions it does not list.
+    let mut others_unaffected = true;
+    // Per entry whose default is "affected": what its own ranges say about a version they do not contain.
+    let mut past_ends = Vec::new();
+    let mut bounded = false;
     let mut fixed = String::new();
     let entries = affected.as_array().into_iter().flatten().filter(|e| {
         name_key(text(e, "vendor")) == vendor && {
@@ -625,7 +685,11 @@ pub(crate) fn cna_verdict(affected: &Value, vendor: &str, product: &str, version
         }
     });
     for e in entries {
-        default_affected |= text(e, "default") == "affected";
+        let by_default = text(e, "default") == "affected";
+        default_affected |= by_default;
+        others_unaffected &= text(e, "default") == "unaffected";
+        let mut ranges = Vec::new();
+        let mut entry_skipped = false;
         for v in e
             .get("versions")
             .and_then(Value::as_array)
@@ -663,21 +727,35 @@ pub(crate) fn cna_verdict(affected: &Value, vendor: &str, product: &str, version
                     .as_ref()
                     .is_some_and(|b| !is_version(Scheme::Generic, &b.version))
                 {
+                    entry_skipped = true;
                     continue;
                 }
                 Range { start, end }
             } else if is_version(Scheme::Generic, start) {
                 Range::exact(start)
             } else {
+                entry_skipped = true;
                 continue;
             };
             parseable = true;
+            if status == "affected" && range.end.is_some() && range.start != range.end {
+                ranges.push(range.clone());
+            }
             if is_version(Scheme::Generic, version) && range.contains(Scheme::Generic, version) {
                 statuses.push(status.to_owned());
                 if status == "affected" && !lt.is_empty() && lt != "*" {
                     fixed = lt.to_owned();
                 }
             }
+        }
+        bounded |= !ranges.is_empty();
+        others_unaffected &= !entry_skipped;
+        if by_default {
+            past_ends.push(if entry_skipped {
+                None
+            } else {
+                past_end(&ranges, version)
+            });
         }
     }
     if !is_version(Scheme::Generic, version) || !parseable {
@@ -690,23 +768,63 @@ pub(crate) fn cna_verdict(affected: &Value, vendor: &str, product: &str, version
             Verdict::NotAffected
         };
     }
-    let affected = if statuses.iter().any(|s| s == "affected") {
-        true
-    } else if statuses.iter().any(|s| s == "unaffected") {
-        false
-    } else {
-        default_affected
-    };
-    if affected {
-        Verdict::Affected {
+    if statuses.iter().any(|s| s == "affected") {
+        return Verdict::Affected {
             checked: true,
             fixed,
-        }
+        };
+    }
+    if statuses.iter().any(|s| s == "unaffected") {
+        return Verdict::RuledOut;
+    }
+    if default_affected {
+        return if past_ends.contains(&None) {
+            Verdict::ByDefault
+        } else if past_ends.contains(&Some(PastEnd::LastKnown)) {
+            Verdict::AfterLastKnown
+        } else {
+            Verdict::RuledOut
+        };
+    }
+    if statuses.is_empty() && bounded && others_unaffected {
+        Verdict::RuledOut
     } else {
         Verdict::NotAffected
     }
 }
 
+/// How the affected range below a version ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PastEnd {
+    /// `lessThan`: the record names the version that fixes it.
+    Fixed,
+    /// `lessThanOrEqual`: the last version known to be affected; a fix may not exist yet.
+    LastKnown,
+}
+
+/// Whether `version` follows the end of an affected range in the same branch, i.e. differs from it only in the
+/// last part (7.24.6 after "< 7.24.5"). Many records give such ranges and still say `defaultStatus: affected`; read
+/// literally, their ends would mean nothing. Other branches give `None`: Adobe lists only the oldest one of
+/// ColdFusion ("<= 2021.20") while 2023.x is affected as well.
+fn past_end(ranges: &[Range], version: &str) -> Option<PastEnd> {
+    let branch = |v: &str| v.rsplit_once('.').map(|(b, _)| b.to_owned());
+    let own = branch(version).filter(|_| is_version(Scheme::Generic, version))?;
+    let end = ranges
+        .iter()
+        .filter_map(|r| r.end.as_ref())
+        .filter(|e| {
+            branch(&e.version).as_ref() == Some(&own)
+                && compare(Scheme::Generic, &e.version, version).is_le()
+        })
+        .max_by(|a, b| compare(Scheme::Generic, &a.version, &b.version))?;
+    Some(if end.inclusive {
+        PastEnd::LastKnown
+    } else {
+        PastEnd::Fixed
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cna(
     pool: &SqlitePool,
     asset: &Asset,
@@ -714,6 +832,8 @@ async fn cna(
     product: &str,
     since: i64,
     hits: &mut Hits,
+    ruled_out_by_nvd: &HashSet<String>,
+    ruled_out: &mut HashSet<String>,
 ) -> Result<()> {
     let rows: Vec<PackedRow> = sqlx::query_as(
         "SELECT c.id, c.affected, c.affected_z, c.published_ms
@@ -728,6 +848,20 @@ async fn cna(
         let affected = crate::storage::packed::text(affected, affected_z);
         let affected: Value = serde_json::from_str(&affected).unwrap_or(Value::Null);
         let verdict = cna_verdict(&affected, vendor, product, &asset.version);
+        match verdict {
+            Verdict::RuledOut => {
+                ruled_out.insert(cve);
+                continue;
+            }
+            Verdict::ByDefault
+            | Verdict::AfterLastKnown
+            | Verdict::Affected { checked: false, .. }
+                if ruled_out_by_nvd.contains(&cve) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
         add_product_hit(hits, &cve, verdict, Method::Cna, published, since);
     }
     Ok(())
@@ -848,12 +982,32 @@ fn pair_bounds(ranges: Vec<Range>) -> Vec<Range> {
     out
 }
 
+/// The version ranges the rows of one advisory mark as affected.
+fn csaf_ranges(rows: &[&CsafRow]) -> Vec<Range> {
+    pair_bounds(
+        rows.iter()
+            .filter(|r| csaf_affected(r))
+            .filter_map(|r| csaf_range(&r.version, r.version_range))
+            .collect(),
+    )
+}
+
+fn csaf_affected(r: &CsafRow) -> bool {
+    r.status == "affected" || (r.status.is_empty() && r.version_range)
+}
+
+/// Whether the advisory names `version` itself or a range closed on both sides around it. The BSI often gives
+/// only the upper end per branch ("<7.24.2", "<7.25 beta 3"), so a fixed version of one branch lies below the
+/// end of the next one.
+fn csaf_precise(rows: &[&CsafRow], version: &str) -> bool {
+    is_version(Scheme::Generic, version)
+        && csaf_ranges(rows)
+            .iter()
+            .any(|r| r.start.is_some() && r.end.is_some() && r.contains(Scheme::Generic, version))
+}
+
 /// What the rows of one advisory say about `version`.
 fn csaf_verdict(rows: &[&CsafRow], version: &str) -> Verdict {
-    let affected: Vec<&&CsafRow> = rows
-        .iter()
-        .filter(|r| r.status == "affected" || (r.status.is_empty() && r.version_range))
-        .collect();
     let mut fixed_versions: Vec<&str> = rows
         .iter()
         .filter(|r| r.status == "fixed" || (r.status.is_empty() && !r.version_range))
@@ -861,12 +1015,7 @@ fn csaf_verdict(rows: &[&CsafRow], version: &str) -> Verdict {
         .filter(|v| is_version(Scheme::Generic, v))
         .collect();
     fixed_versions.sort_by(|a, b| compare(Scheme::Generic, a, b));
-    let ranges = pair_bounds(
-        affected
-            .iter()
-            .filter_map(|r| csaf_range(&r.version, r.version_range))
-            .collect(),
-    );
+    let ranges = csaf_ranges(rows);
     let known = is_version(Scheme::Generic, version);
     let fixed_after = |v: &str| {
         fixed_versions
@@ -896,7 +1045,7 @@ fn csaf_verdict(rows: &[&CsafRow], version: &str) -> Verdict {
             Verdict::NotAffected
         };
     }
-    if affected.is_empty() {
+    if !rows.iter().any(|r| csaf_affected(r)) {
         Verdict::NotAffected
     } else {
         Verdict::Affected {
@@ -912,6 +1061,7 @@ async fn csaf(
     keys: &[(String, String)],
     since: i64,
     hits: &mut Hits,
+    ruled_out: &HashSet<String>,
 ) -> Result<()> {
     // Product keys as CSAF writes them: "openssh", or with the vendor in front ("avmfritzbox").
     let mut products: Vec<String> = Vec::new();
@@ -958,11 +1108,11 @@ async fn csaf(
         if !checked && first.published_ms.is_none_or(|p| p < since) {
             continue;
         }
-        affected.push((*seq, first, fixed));
+        affected.push((*seq, first, fixed, csaf_precise(rows, &asset.version)));
     }
-    let seqs: Vec<i64> = affected.iter().map(|(s, _, _)| *s).collect();
+    let seqs: Vec<i64> = affected.iter().map(|(s, ..)| *s).collect();
     let cves = cves_of(pool, "advisory_cves", "advisory_seq", &seqs).await?;
-    for (seq, r, fixed) in affected {
+    for (seq, r, fixed, precise) in affected {
         let found = |vuln: String, title: String| Found {
             vuln,
             title,
@@ -976,6 +1126,10 @@ async fn csaf(
         match cves.get(&seq) {
             Some(list) if !list.is_empty() => {
                 for cve in list {
+                    // Ranges of the CVE record or the NVD that leave the version out beat a coarse advisory.
+                    if !precise && ruled_out.contains(cve) && !hits.0.contains_key(cve) {
+                        continue;
+                    }
                     hits.add(found(cve.clone(), String::new()));
                 }
             }
@@ -1110,6 +1264,7 @@ mod tests {
                 fixed: "9.8".into()
             }
         );
+        // Not `RuledOut`: 7.0p1 is named as a single update.
         assert_eq!(v("9.8p1"), Verdict::NotAffected);
         assert_eq!(
             v("7.0p1"),
@@ -1156,8 +1311,8 @@ mod tests {
                 fixed: String::new()
             }
         );
-        assert_eq!(v("9.8p1"), Verdict::NotAffected);
-        assert_eq!(v("8.4p1"), Verdict::NotAffected);
+        assert_eq!(v("9.8p1"), Verdict::RuledOut);
+        assert_eq!(v("8.4p1"), Verdict::RuledOut);
         let na = json!([{"vendor": "n/a", "product": "Widget", "versions": [{"version": "n/a", "status": "affected"}]}]);
         assert_eq!(
             cna_verdict(&na, "na", "widget", "1.0"),
@@ -1174,6 +1329,170 @@ mod tests {
                 checked: true,
                 fixed: "2.4.1".into()
             }
+        );
+    }
+
+    #[test]
+    fn the_default_of_a_record_does_not_undo_its_ranges() {
+        let routeros = |default: &str, versions: Value| json!([{"vendor": "MikroTik", "product": "RouterOS", "default": default, "versions": versions}]);
+        let v = |a: &Value, version| cna_verdict(a, "mikrotik", "routeros", version);
+        // CVE-2026-103903
+        let lt = routeros(
+            "affected",
+            json!([{"version": "7.0.0", "less_than": "7.24.5", "status": "affected", "type": "semver"},
+                   {"version": "7.25rc1", "status": "unaffected", "type": "custom"}]),
+        );
+        assert!(matches!(
+            v(&lt, "7.24.4"),
+            Verdict::Affected { checked: true, .. }
+        ));
+        assert_eq!(v(&lt, "7.24.5"), Verdict::RuledOut);
+        assert_eq!(v(&lt, "7.24.6"), Verdict::RuledOut);
+        assert_eq!(v(&lt, "6.49.9"), Verdict::ByDefault, "below the range");
+        // "Up to and including": the last known version, a fix may be missing.
+        let lte = routeros(
+            "affected",
+            json!([{"version": "0", "less_than_or_equal": "7.24.5", "status": "affected"}]),
+        );
+        assert_eq!(v(&lte, "7.24.6"), Verdict::AfterLastKnown);
+        // In a branch the record does not list, the default still counts.
+        assert_eq!(v(&lt, "7.25.1"), Verdict::ByDefault);
+        let coldfusion = routeros(
+            "affected",
+            json!([{"version": "0", "less_than_or_equal": "2021.20", "status": "affected"}]),
+        );
+        assert_eq!(v(&coldfusion, "2023.10"), Verdict::ByDefault);
+        assert_eq!(v(&coldfusion, "2021.21"), Verdict::AfterLastKnown);
+        let branches = routeros(
+            "affected",
+            json!([{"version": "7.9.0", "less_than": "7.9.13", "status": "affected"},
+                   {"version": "7.12.0", "less_than": "7.12.2", "status": "affected"}]),
+        );
+        assert_eq!(v(&branches, "7.9.14"), Verdict::RuledOut);
+        assert_eq!(v(&branches, "7.10.5"), Verdict::ByDefault);
+        assert_eq!(v(&branches, "7.13.0"), Verdict::ByDefault);
+        // The kernel's records: single affected versions (where the bug came in) and the fixed ranges.
+        let kernel = routeros(
+            "affected",
+            json!([{"version": "5.10", "status": "affected"},
+                   {"version": "0", "less_than": "5.10", "status": "unaffected"},
+                   {"version": "6.12.3", "less_than_or_equal": "6.12.*", "status": "unaffected"}]),
+        );
+        assert_eq!(v(&kernel, "6.1.50"), Verdict::ByDefault);
+        assert_eq!(v(&kernel, "5.4"), Verdict::RuledOut);
+        // An end that cannot be read, a second entry without versions or an unknown default decide nothing.
+        let unreadable = routeros(
+            "affected",
+            json!([{"version": "7.0", "less_than": "7.24.5", "status": "affected"},
+                   {"version": "8.0", "less_than": "next", "status": "affected"}]),
+        );
+        assert_eq!(v(&unreadable, "7.24.6"), Verdict::ByDefault);
+        let mut two = lt.as_array().unwrap().clone();
+        two.push(json!({"vendor": "MikroTik", "product": "RouterOS", "default": "affected"}));
+        assert_eq!(v(&Value::Array(two), "7.24.6"), Verdict::ByDefault);
+        for (default, want) in [
+            ("unknown", Verdict::NotAffected),
+            ("", Verdict::NotAffected),
+            ("unaffected", Verdict::RuledOut),
+        ] {
+            let a = routeros(
+                default,
+                json!([{"version": "7.0", "less_than": "7.24.5", "status": "affected"}]),
+            );
+            assert_eq!(v(&a, "7.24.6"), want, "{default:?}");
+        }
+    }
+
+    #[test]
+    fn single_versions_of_the_nvd_rule_out_nothing() {
+        let configs = json!([{"nodes": [{"cpeMatch": [
+            {"criteria": "cpe:2.3:o:mikrotik:routeros:6.49.9:*:*:*:*:*:*:*", "vulnerable": true}]}]}]);
+        assert_eq!(
+            nvd_verdict(&configs, "mikrotik", "routeros", "7.24.6"),
+            Verdict::NotAffected
+        );
+        // ColdFusion: a range for the old releases, the affected updates of 2023 one by one.
+        let configs = json!([{"nodes": [{"cpeMatch": [
+            {"criteria": "cpe:2.3:a:adobe:coldfusion:*:*:*:*:*:*:*:*", "vulnerable": true, "versionEndExcluding": "2021"},
+            {"criteria": "cpe:2.3:a:adobe:coldfusion:2023:update10:*:*:*:*:*:*", "vulnerable": true}]}]}]);
+        assert_eq!(
+            nvd_verdict(&configs, "adobe", "coldfusion", "2023.10"),
+            Verdict::NotAffected
+        );
+    }
+
+    #[tokio::test]
+    async fn ranges_beat_the_default_and_coarse_advisories() {
+        let (pool, _dir) = pool().await;
+        let now = 1_800_000_000_000_i64;
+        // As published for RouterOS (CVE-2026-86060 with WID-SEC-2026-3193, CVE-2023-30800); 1 has no ranges
+        // beside the advisory, 2 is named by an advisory with a closed range.
+        exec(
+            &pool,
+            r#"INSERT INTO cves (id, state, published_ms, affected) VALUES
+                 ('CVE-2026-86060', 'published', 1799900000000, '[{"vendor":"Mikrotik","product":"RouterOS","default":"unaffected","versions":[
+                    {"version":"7.24","less_than":"7.24.2","status":"affected"},{"version":"7.0.0","less_than":"7.23.4","status":"affected"},
+                    {"version":"6.0.0","less_than":"6.49.21","status":"affected"}]}]'),
+                 ('CVE-2023-30800', 'published', 1799900000000, '[{"vendor":"MikroTik","product":"RouterOS","default":"affected","versions":[
+                    {"version":"6.49.10","status":"unaffected"},{"version":"6.49.9","status":"affected"}]}]'),
+                 ('CVE-2026-1', 'published', 1799900000000, '[]'),
+                 ('CVE-2026-2', 'published', 1799900000000, '[{"vendor":"Mikrotik","product":"RouterOS","default":"unaffected","versions":[
+                    {"version":"7.0","less_than":"7.24.2","status":"affected"}]}]');
+               INSERT INTO cve_products VALUES
+                 ('CVE-2026-86060', 'cna', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS'),
+                 ('CVE-2023-30800', 'cna', 'mikrotik', 'routeros', 'MikroTik', 'RouterOS'),
+                 ('CVE-2023-30800', 'nvd', 'mikrotik', 'routeros', 'mikrotik', 'routeros'),
+                 ('CVE-2026-2', 'cna', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS');
+               INSERT INTO nvd_cves (cve_id, configs) VALUES ('CVE-2023-30800',
+                 '[{"nodes":[{"cpeMatch":[{"criteria":"cpe:2.3:o:mikrotik:routeros:*:*:*:*:-:*:*:*","vulnerable":true,"versionStartIncluding":"6.0","versionEndExcluding":"6.49.10"}]}]}]');
+               INSERT INTO advisories (seq, provider_id, source, url, tracking_id, display_id, title, severity, published_ms, fetched_ms) VALUES
+                 (1, 1, 'bsi', 'u1', 'W-1', 'WID-SEC-2026-3193', 'RouterOS', 'high', 0, 0),
+                 (2, 1, 'bsi', 'u2', 'W-2', 'WID-SEC-2026-2', 'RouterOS', 'high', 0, 0);
+               INSERT INTO advisory_cves VALUES (1, 'CVE-2026-86060'), (1, 'CVE-2026-1'), (2, 'CVE-2026-2');
+               INSERT INTO advisory_products (advisory_seq, product_id, vendor, product, vendor_name, product_name, name, version, version_range, status) VALUES
+                 (1, 'P1', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '<6.49.21', 1, 'affected'),
+                 (1, 'P2', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '<7.24.2', 1, 'affected'),
+                 (1, 'P3', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '<7.25 beta 3', 1, 'affected'),
+                 (2, 'P1', 'mikrotik', 'routeros', 'Mikrotik', 'RouterOS', 'x', '7.24-7.24.9', 1, 'affected');"#,
+        )
+        .await;
+        let found = |version: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let asset = Input {
+                    kind: "software".into(),
+                    vendor_name: "Mikrotik".into(),
+                    product_name: "RouterOS".into(),
+                    version: version.into(),
+                    ..Input::default()
+                }
+                .check()
+                .unwrap()
+                .as_asset(1, now);
+                find(&pool, &asset)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| (f.vuln, f.method))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let hit = |id: &str, method| (id.to_owned(), method);
+        assert_eq!(
+            found("7.24.6").await,
+            [
+                hit("CVE-2026-1", Method::Csaf),
+                hit("CVE-2026-2", Method::Csaf)
+            ],
+            "only what no range rules out, and the advisory with a closed range"
+        );
+        assert_eq!(
+            found("7.24.1").await,
+            [
+                hit("CVE-2026-1", Method::Csaf),
+                hit("CVE-2026-2", Method::Cna),
+                hit("CVE-2026-86060", Method::Cna)
+            ]
         );
     }
 
